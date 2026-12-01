@@ -705,6 +705,7 @@ let reach_config = rustclaw_tool::ReachConfig {
             .route("/webhook", axum::routing::post(webhook_handler))
             .route("/webhook/:source", axum::routing::post(webhook_source_handler))
             .route("/channel/wechat/inbound", axum::routing::post(wechat_inbound_handler))
+            .route("/api/meetings/draft", axum::routing::post(meeting_draft_handler))
             .route("/api/message", axum::routing::post(message_handler))
             .route("/api/session", axum::routing::get(session_list_handler))
             .route("/api/session/:id", axum::routing::delete(session_delete_handler))
@@ -1301,6 +1302,21 @@ async fn metrics_handler() -> impl axum::response::IntoResponse {
         [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         body,
     )
+}
+
+async fn meeting_draft_handler(
+    State(state): State<Arc<Gateway>>,
+    Json(payload): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let text = payload["transcript"].as_str().unwrap_or("").trim();
+    if text.is_empty() || text.len() > 200_000 {
+        return (StatusCode::BAD_REQUEST, api_error("invalid transcript length"));
+    }
+    match state.agent.draft_meeting(text).await {
+        Ok(reply) if !reply.trim().is_empty() =>
+            (StatusCode::OK, Json(serde_json::json!({"response": reply}))),
+        _ => (StatusCode::BAD_GATEWAY, api_error("meeting draft provider unavailable")),
+    }
 }
 
 async fn message_handler(
