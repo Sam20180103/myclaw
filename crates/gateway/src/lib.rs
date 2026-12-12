@@ -1,3 +1,5 @@
+mod dingtalk;
+
 use axum::{
     extract::State,
     routing::get,
@@ -947,6 +949,7 @@ let reach_config = rustclaw_tool::ReachConfig {
         }
 
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        dingtalk::start(Arc::new(self.clone()));
         axum::serve(listener, app).await?;
 
         Ok(())
@@ -1312,91 +1315,32 @@ async fn message_handler(
     match request {
         Ok(JsonRpcRequest::Standard(req)) => {
             match req.method.as_str() {
-                "message.send" => {
-                    let channel = req.params.get("channel")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("http");
-                    
-                    let session_key = req.params.get("sessionKey")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                    
-                    let content = req.params.get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-
-let envelope = Envelope::new(
-    channel,
-    &session_key,
-    Message {
-        role: Role::User,
-        content: Content::text(content),
-    },
-);
-
-    match state.agent.process_with_loop(envelope).await {
-        Ok(AgentResponse { session_key, message, tool_calls }) => {
-            let response_content = content_to_text(message.content);
-            Json(serde_json::json!({
-                "success": true,
-                "sessionKey": session_key,
-                "response": response_content,
-                "toolCalls": tool_calls.len(),
-            }))
-        }
-        Err(e) => {
-            error!("Agent error: {}", e);
-            Json(serde_json::json!({
-                "success": false,
-                "error": e.to_string()
-            }))
-        }
-    }
-}
-"message.send_with_loop" => {
-    let channel = req.params.get("channel")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("http");
-                    
-                    let session_key = req.params.get("sessionKey")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                    
-                    let content = req.params.get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-
-let envelope = Envelope::new(
-    channel,
-    &session_key,
-    Message {
-        role: Role::User,
-        content: Content::text(content),
-    },
-);
-
-    match state.agent.process_with_loop(envelope).await {
-        Ok(AgentResponse { session_key, message, tool_calls }) => {
-            let response_content = content_to_text(message.content);
-            Json(serde_json::json!({
-                "success": true,
-                "sessionKey": session_key,
-                "response": response_content,
-                "toolCalls": tool_calls.len(),
-            }))
-        }
-        Err(e) => {
-            error!("Agent error: {}", e);
-            Json(serde_json::json!({
-                "success": false,
-                "error": e.to_string()
-            }))
-        }
-    }
-}
-"session.list" => {
+                "message.send" | "message.send_with_loop" => {
+                    let params = &req.params;
+                    let channel = params.get("channel").and_then(|v| v.as_str()).unwrap_or("http");
+                    let session_key = params.get("sessionKey").and_then(|v| v.as_str())
+                        .map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let envelope = Envelope::new(channel, &session_key, Message {
+                        role: Role::User,
+                        content: Content::text(content),
+                    });
+                    match state.agent.process_with_loop(envelope).await {
+                        Ok(AgentResponse { session_key, message, tool_calls }) => {
+                            Json(serde_json::json!({
+                                "success": true,
+                                "sessionKey": session_key,
+                                "response": content_to_text(message.content),
+                                "toolCalls": tool_calls.len(),
+                            }))
+                        }
+                        Err(e) => {
+                            error!("Agent error: {}", e);
+                            Json(serde_json::json!({ "success": false, "error": e.to_string() }))
+                        }
+                    }
+                }
+                "session.list" => {
                     let sessions: Vec<_> = state.sessions.read().values()
                         .map(|s| serde_json::json!({
                             "id": s.id,
