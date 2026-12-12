@@ -554,6 +554,20 @@ impl AgentRuntime {
         envelope: Envelope,
         budget_override: Option<u32>,
     ) -> Result<AgentResponse, AgentError> {
+        self.process_inner(envelope, budget_override, true).await
+    }
+
+    /// Text-only channels do not see shared memory or advertise/execute any tools.
+    pub async fn process_text_only(&self, envelope: Envelope) -> Result<AgentResponse, AgentError> {
+        self.process_inner(envelope, None, false).await
+    }
+
+    async fn process_inner(
+        &self,
+        envelope: Envelope,
+        budget_override: Option<u32>,
+        tools_enabled: bool,
+    ) -> Result<AgentResponse, AgentError> {
         let session_key = envelope.session_key.clone();
         // P2-17: 按调用者取有效工具策略 (未配置覆盖时即全局策略)
         let policy = self.tool_policy.for_principal(envelope.principal.as_deref());
@@ -664,7 +678,7 @@ impl AgentRuntime {
             // G2: 稳定的 base system prompt 置于最前,保证可缓存前缀稳定 (Anthropic
             // 将这些前导 System 消息提升为带 cache_control 的 system 块)。
             let mut messages = history;
-            if let Some(ref memory) = self.memory_manager {
+            if let Some(memory) = self.memory_manager.as_ref().filter(|_| tools_enabled) {
                 let memory_text = memory.get_memory_text();
                 if !memory_text.is_empty() {
                     messages.insert(0, Message {
@@ -678,17 +692,21 @@ impl AgentRuntime {
                 content: Content::text(self.base_system_prompt.clone()),
             });
 
-            let tool_schemas: Vec<serde_json::Value> = self.tool_registry.available_schemas()
-                .into_iter()
-                .map(|s| serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": s.name,
-                        "description": s.description,
-                        "parameters": s.parameters,
-                    }
-                }))
-                .collect();
+            let tool_schemas: Vec<serde_json::Value> = if tools_enabled {
+                self.tool_registry.available_schemas()
+                    .into_iter()
+                    .map(|s| serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": s.name,
+                            "description": s.description,
+                            "parameters": s.parameters,
+                        }
+                    }))
+                    .collect()
+            } else {
+                vec![]
+            };
 
             // P1-5: LLM 调用与取消竞速 (长响应期间用户可中止)
             let llm_call = self.provider_client.complete_with_tools(messages, tool_schemas);
@@ -720,7 +738,9 @@ impl AgentRuntime {
                 }
             }).collect();
 
-            if tool_calls.is_empty() {
+            if !tools_enabled {
+                tool_calls.clear();
+            } else if tool_calls.is_empty() {
                 tool_calls = self.parse_tool_calls(&response_text);
             }
 
@@ -1713,6 +1733,28 @@ mod tests {
         async fn list_models(&self) -> Result<Vec<String>, rustclaw_provider::ProviderError> {
             Ok(vec![])
         }
+    }
+
+    #[tokio::test]
+    async fn text_only_discards_even_provider_requested_tools() {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(EchoTool));
+        let provider = ProviderClient::new(Some(Arc::new(MockProvider {
+            calls: AtomicUsize::new(0),
+        })));
+        let rt = AgentRuntime::new(AgentConfig::default())
+            .with_tools(registry)
+            .with_provider(provider);
+        let input = Envelope::new(
+            "dingtalk",
+            "text-only-test",
+            Message { role: Role::User, content: Content::text("hi") },
+        );
+        let response = rt.process_text_only(input).await.unwrap();
+        assert!(matches!(response.message.content, Content::Text(ref t) if t == "let me check"));
+        assert!(response.tool_calls.is_empty());
+        let session = rt.get_session("text-only-test").unwrap();
+        assert!(!session.messages.iter().any(|m| m.role == Role::Tool));
     }
 
     #[tokio::test]
