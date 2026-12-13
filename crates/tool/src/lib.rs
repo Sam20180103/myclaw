@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod workspace_ops;
+pub use workspace_ops::*;
+
 pub mod reach;
 pub use reach::*;
 
@@ -121,30 +124,6 @@ impl FileReadTool {
     pub fn new(allowed_dirs: Vec<String>) -> Self {
         Self { allowed_dirs }
     }
-
-    fn validate_path(&self, path: &str) -> Result<(), ToolError> {
-        // Reject path traversal
-        if path.contains("..") {
-            return Err(ToolError::SandboxViolation(
-                "Path traversal not allowed".to_string(),
-            ));
-        }
-        // If allowed_dirs is configured, check path is within allowed directories
-        if !self.allowed_dirs.is_empty() {
-            let canonical = std::path::Path::new(path)
-                .canonicalize()
-                .map_err(|e| ToolError::InvalidParams(format!("Invalid path: {}", e)))?;
-            let path_str = canonical.to_string_lossy();
-            let allowed = self.allowed_dirs.iter().any(|dir| path_str.starts_with(dir));
-            if !allowed {
-                return Err(ToolError::SandboxViolation(format!(
-                    "Path '{}' is not within allowed directories",
-                    path
-                )));
-            }
-        }
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -160,14 +139,16 @@ impl Tool for FileReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "file_read".to_string(),
-            description: "Read content from a file (path traversal protected)".to_string(),
+            description: "Read up to 200000 characters, or select an inclusive 1-based line range".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "description": "Path to the file to read (must be within allowed directories)"
-                    }
+                    },
+                    "start_line": {"type":"integer", "minimum":1, "default":1},
+                    "end_line": {"type":"integer", "minimum":1}
                 },
                 "required": ["path"]
             }),
@@ -180,13 +161,7 @@ impl Tool for FileReadTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidParams("Missing 'path' parameter".to_string()))?;
 
-        self.validate_path(path)?;
-
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-
-        Ok(serde_json::json!({ "content": content }))
+        workspace_ops::read_file(&self.allowed_dirs, path, &params).await
     }
 }
 
@@ -521,6 +496,10 @@ impl Tool for ResumeReadTool {
 impl ToolRegistry {
     pub fn register_builtin_tools(&self) {
         self.register(Arc::new(FileReadTool::new(vec![])));
+        self.register(Arc::new(FileEditTool::new(vec![])));
+        self.register(Arc::new(DirListTool::new(vec![])));
+        self.register(Arc::new(GrepSearchTool::new(vec![])));
+        self.register(Arc::new(ShellInspectTool::default()));
         self.register(Arc::new(FileWriteTool::new(vec![])));
         self.register(Arc::new(ShellExecTool::default()));
         self.register(Arc::new(OpenCodeTool::default()));
@@ -827,28 +806,16 @@ impl SandboxExecutor {
             ));
         }
 
-        let timeout = std::time::Duration::from_millis(self.config.timeout_ms);
         let (program, args) = self.backend.build_invocation(command, self.config.max_memory_mb);
+        self.run(tokio::process::Command::new(program).args(args)).await
+    }
 
-        let output = tokio::time::timeout(
-            timeout,
-            tokio::process::Command::new(&program)
-                .args(&args)
-                .output()
-        )
-        .await
-        .map_err(|_| ToolError::Timeout)?
-        .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-
-        if !output.status.success() && output.status.code() != Some(0) {
-            return Ok(serde_json::json!({
-                "stdout": String::from_utf8_lossy(&output.stdout),
-                "stderr": String::from_utf8_lossy(&output.stderr),
-                "exit_code": output.status.code(),
-                "killed": false,
-                "timeout": false,
-            }));
-        }
+    async fn run(&self, command: &mut tokio::process::Command) -> Result<serde_json::Value, ToolError> {
+        let timeout = std::time::Duration::from_millis(self.config.timeout_ms);
+        let output = tokio::time::timeout(timeout, command.output())
+            .await
+            .map_err(|_| ToolError::Timeout)?
+            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
 
         Ok(serde_json::json!({
             "stdout": String::from_utf8_lossy(&output.stdout),
