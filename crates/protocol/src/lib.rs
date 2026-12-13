@@ -196,6 +196,9 @@ pub enum Role {
 /// 一次工具调用请求 (承载原生 tool_calls 语义)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCallSpec {
+    /// Gemini 的原生调用签名，仅随同一工具调用回传，不属于工具参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
     /// 工具调用 ID (provider 分配,用于与 tool_result 配对)
     pub id: String,
     /// 工具名
