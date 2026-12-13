@@ -705,6 +705,7 @@ let reach_config = rustclaw_tool::ReachConfig {
             .route("/webhook", axum::routing::post(webhook_handler))
             .route("/webhook/:source", axum::routing::post(webhook_source_handler))
             .route("/channel/wechat/inbound", axum::routing::post(wechat_inbound_handler))
+            .route("/api/meetings/lookup", axum::routing::post(meeting_lookup_handler))
             .route("/api/meetings/draft", axum::routing::post(meeting_draft_handler))
             .route("/api/message", axum::routing::post(message_handler))
             .route("/api/session", axum::routing::get(session_list_handler))
@@ -1230,6 +1231,10 @@ async fn process_webhook(
                 "response": content_to_text(message.content),
             })),
         ),
+        Err(rustclaw_agent::AgentError::RateLimited) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            api_error("provider rate limited"),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1304,6 +1309,26 @@ async fn metrics_handler() -> impl axum::response::IntoResponse {
     )
 }
 
+async fn meeting_lookup_handler(
+    State(state): State<Arc<Gateway>>,
+    Json(payload): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let question = payload["question"].as_str().unwrap_or("").trim();
+    let evidence = payload["evidence"].as_array();
+    let material = payload.to_string();
+    if question.is_empty() || evidence.map_or(true, |items| items.is_empty() || items.len() > 4) || material.len() > 32_000 {
+        return (StatusCode::BAD_REQUEST, api_error("invalid lookup request"));
+    }
+    match state.agent.lookup_meeting(&material).await {
+        Err(rustclaw_provider::ProviderError::RateLimited) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            api_error("provider rate limited"),
+        ),
+        Ok(reply) if !reply.trim().is_empty() => (StatusCode::OK, Json(serde_json::json!({"response": reply}))),
+        _ => (StatusCode::BAD_GATEWAY, api_error("lookup provider unavailable")),
+    }
+}
+
 async fn meeting_draft_handler(
     State(state): State<Arc<Gateway>>,
     Json(payload): Json<serde_json::Value>,
@@ -1313,6 +1338,10 @@ async fn meeting_draft_handler(
         return (StatusCode::BAD_REQUEST, api_error("invalid transcript length"));
     }
     match state.agent.draft_meeting(text).await {
+        Err(rustclaw_provider::ProviderError::RateLimited) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            api_error("provider rate limited"),
+        ),
         Ok(reply) if !reply.trim().is_empty() =>
             (StatusCode::OK, Json(serde_json::json!({"response": reply}))),
         _ => (StatusCode::BAD_GATEWAY, api_error("meeting draft provider unavailable")),
