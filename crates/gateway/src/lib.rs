@@ -19,7 +19,10 @@ use rustclaw_protocol::{JsonRpcRequest, Envelope, Message, Role, Content};
 use rustclaw_agent::{AgentRuntime, AgentConfig, AgentResponse};
 use rustclaw_skill::{SkillManager, SkillConfig, SkillLanguage, SkillApprovalRequest};
 use rustclaw_config::{Config, ProviderConfig};
-use rustclaw_provider::{ProviderClient, OpenAiProvider, AnthropicProvider, LlmProvider};
+use rustclaw_provider::{
+    ProviderClient, OpenAiProvider, AnthropicProvider, GeminiProvider, LlmProvider,
+    DEFAULT_PROVIDER_TIMEOUT_MS,
+};
 use rustclaw_feishu::{FeishuChannel, FeishuConfig, WebSocketManager};
 use rustclaw_wechat::{WeChatChannel, WeChatConfig, WeChatGroupConfig};
 use rustclaw_channel::{Channel, ChannelEvent};
@@ -206,30 +209,34 @@ impl Gateway {
             max_concurrent_per_lane: config.agent.max_concurrent_sessions,
             max_loop_duration_ms: config.agent.max_loop_duration_ms,
             max_tool_result_chars: config.agent.max_tool_result_chars,
+            custom_system_prompt: config.agent.system_prompt.clone(),
         };
         
-let reach_config = rustclaw_tool::ReachConfig {
-        web_endpoint: config.tools.reach.web_endpoint.clone(),
-        web_timeout_ms: config.tools.reach.web_timeout_ms,
-        video_timeout_ms: config.tools.reach.video_timeout_ms,
-        github_timeout_ms: config.tools.reach.github_timeout_ms,
-        social_timeout_ms: config.tools.reach.social_timeout_ms,
-        reddit_user_agent: config.tools.reach.reddit_user_agent.clone(),
-        weibo_api_base: config.tools.reach.weibo_api_base.clone(),
-        mcp_endpoint: config.tools.reach.mcp_endpoint.clone(),
-        linkedin_mcp_endpoint: config.tools.reach.linkedin_mcp_endpoint.clone(),
-        wechat_mcp_endpoint: config.tools.reach.wechat_mcp_endpoint.clone(),
-        boss_mcp_endpoint: config.tools.reach.boss_mcp_endpoint.clone(),
-        podcast_mcp_endpoint: config.tools.reach.podcast_mcp_endpoint.clone(),
-        boss_cookie: config.tools.reach.boss_cookie.clone(),
-        exa_api_key: config.tools.reach.exa_api_key.clone(),
-        xhs_mcp_endpoint: config.tools.reach.xhs_mcp_endpoint.clone(),
-        xhs_cookie: config.tools.reach.xhs_cookie.clone(),
-        image_gen_base_url: config.tools.reach.image_gen_base_url.clone(),
-        image_gen_api_key: config.tools.reach.image_gen_api_key.clone(),
-        image_gen_model: config.tools.reach.image_gen_model.clone(),
-        image_gen_output_dir: config.tools.reach.image_gen_output_dir.clone(),
-    };
+        let reach_config = rustclaw_tool::ReachConfig {
+            web_endpoint: config.tools.reach.web_endpoint.clone(),
+            web_timeout_ms: config.tools.reach.web_timeout_ms,
+            video_timeout_ms: config.tools.reach.video_timeout_ms,
+            github_timeout_ms: config.tools.reach.github_timeout_ms,
+            social_timeout_ms: config.tools.reach.social_timeout_ms,
+            reddit_user_agent: config.tools.reach.reddit_user_agent.clone(),
+            weibo_api_base: config.tools.reach.weibo_api_base.clone(),
+            mcp_endpoint: config.tools.reach.mcp_endpoint.clone(),
+            linkedin_mcp_endpoint: config.tools.reach.linkedin_mcp_endpoint.clone(),
+            wechat_mcp_endpoint: config.tools.reach.wechat_mcp_endpoint.clone(),
+            boss_mcp_endpoint: config.tools.reach.boss_mcp_endpoint.clone(),
+            podcast_mcp_endpoint: config.tools.reach.podcast_mcp_endpoint.clone(),
+            boss_cookie: config.tools.reach.boss_cookie.clone(),
+            exa_api_key: config.tools.reach.exa_api_key.clone(),
+            tavily_api_key: config.tools.reach.tavily_api_key.clone(),
+            brave_api_key: config.tools.reach.brave_api_key.clone(),
+            searxng_url: config.tools.reach.searxng_url.clone(),
+            xhs_mcp_endpoint: config.tools.reach.xhs_mcp_endpoint.clone(),
+            xhs_cookie: config.tools.reach.xhs_cookie.clone(),
+            image_gen_base_url: config.tools.reach.image_gen_base_url.clone(),
+            image_gen_api_key: config.tools.reach.image_gen_api_key.clone(),
+            image_gen_model: config.tools.reach.image_gen_model.clone(),
+            image_gen_output_dir: config.tools.reach.image_gen_output_dir.clone(),
+        };
 
         let mut agent_builder = AgentRuntime::new_with_reach_config(agent_config, Some(reach_config))
             .with_provider(provider_client);
@@ -294,7 +301,17 @@ let reach_config = rustclaw_tool::ReachConfig {
             let hook: rustclaw_agent::ApprovalHook =
                 Arc::new(move |tool_name, args, session_key| {
                     let reg = reg.clone();
-                    Box::pin(async move { reg.request(tool_name, args, session_key).await })
+                    Box::pin(async move {
+                        // 工牌等无交互回推能力的网关会话若意外触发需审批工具,立即拒绝而非阻塞 HTTP 请求 120s
+                        if session_key.starts_with("badge-") {
+                            warn!(
+                                "tool '{}' requires interactive approval, fast-rejecting for badge session {}",
+                                tool_name, session_key
+                            );
+                            return false;
+                        }
+                        reg.request(tool_name, args, session_key).await
+                    })
                 });
             agent_builder = agent_builder.with_approval_hook(hook);
         }
@@ -537,43 +554,152 @@ let reach_config = rustclaw_tool::ReachConfig {
     }
 
     fn create_provider_client(providers: &[ProviderConfig]) -> ProviderClient {
-        // G3: 构造全部已配置 provider (首个为主,其余为降级备选),而非只取第一个。
+        // G3: 构造全部已配置 provider (首个为主,其余为降级备选),完整支持 Gemini/Google 原生与兼容层、NVIDIA NIM、OpenAI、Anthropic、Local。
         let mut clients: Vec<Arc<dyn LlmProvider>> = Vec::new();
         for p in providers {
-            let api_key = p.api_key.clone().or_else(|| {
-                std::env::var("OPENAI_API_KEY").ok()
-            });
+            let ptype = p.provider_type.trim().to_ascii_lowercase();
+            let pname = p.name.trim().to_ascii_lowercase();
+            let model_hint = p.default_model.as_deref().unwrap_or("").to_ascii_lowercase();
+            let timeout_ms = p.timeout_ms.unwrap_or(DEFAULT_PROVIDER_TIMEOUT_MS);
 
-            info!("Provider config: name={}, type={}, model={:?}, base_url={:?}",
-                p.name, p.provider_type, p.default_model, p.base_url);
+            let is_gemini_hint = matches!(ptype.as_str(), "gemini" | "google")
+                || pname.contains("gemini")
+                || pname.contains("google")
+                || model_hint.contains("gemini")
+                || model_hint.contains("hydrogen");
+            let is_nvidia_hint = matches!(ptype.as_str(), "nvidia" | "nim")
+                || pname.contains("nvidia")
+                || model_hint.contains("nemotron")
+                || model_hint.starts_with("nvidia/");
 
-            if let Some(key) = api_key {
-                let provider: Arc<dyn LlmProvider> = match p.provider_type.as_str() {
-                    "openai" | "nvidia" => {
-                        let model = p.default_model.as_deref().unwrap_or("gpt-4o");
-                        info!("Creating OpenAI provider: model={}, base_url={}",
-                            model, p.base_url.as_deref().unwrap_or("https://api.openai.com"));
+            let api_key = p
+                .api_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .or_else(|| {
+                    if is_gemini_hint {
+                        std::env::var("GEMINI_API_KEY")
+                            .ok()
+                            .or_else(|| std::env::var("GOOGLE_API_KEY").ok())
+                    } else if is_nvidia_hint {
+                        std::env::var("NVIDIA_API_KEY")
+                            .ok()
+                            .or_else(|| std::env::var("NGC_API_KEY").ok())
+                    } else if ptype == "anthropic" {
+                        std::env::var("ANTHROPIC_API_KEY").ok()
+                    } else if matches!(ptype.as_str(), "local" | "ollama") {
+                        Some("ollama".to_string())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| std::env::var("OPENAI_API_KEY").ok());
+
+            info!(
+                "Provider config: name={}, type={}, model={:?}, base_url={:?}, timeout_ms={}",
+                p.name, p.provider_type, p.default_model, p.base_url, timeout_ms
+            );
+
+            let Some(key) = api_key else {
+                warn!(
+                    "Provider '{}' (type='{}') skipped: API key missing",
+                    p.name, p.provider_type
+                );
+                continue;
+            };
+
+            let provider: Arc<dyn LlmProvider> = match ptype.as_str() {
+                "gemini" | "google" => {
+                    let model = p.default_model.as_deref().unwrap_or("gemini-4-hydrogen");
+                    let base = p.base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com");
+                    if base.trim_end_matches('/').ends_with("/openai") {
+                        info!("Creating Gemini OpenAI-compat provider: model={}, base_url={}", model, base);
                         Arc::new(
                             OpenAiProvider::new(key, model)
-                                .with_base_url(p.base_url.as_deref().unwrap_or("https://api.openai.com"))
+                                .with_base_url(base)
+                                .with_timeout_ms(timeout_ms),
                         )
-                    }
-                    "anthropic" => {
-                        let model = p.default_model.as_deref().unwrap_or("claude-3-5-sonnet-20241022");
-                        Arc::new(AnthropicProvider::new(key, model))
-                    }
-                    // G12: OpenAI Responses API 形态
-                    "openai-responses" | "responses" => {
-                        let model = p.default_model.as_deref().unwrap_or("gpt-4o");
+                    } else {
+                        info!("Creating native Gemini provider: model={}, base_url={}", model, base);
                         Arc::new(
-                            rustclaw_provider::OpenAiResponsesProvider::new(key, model)
-                                .with_base_url(p.base_url.as_deref().unwrap_or("https://api.openai.com"))
+                            GeminiProvider::new(key, model)
+                                .with_base_url(base)
+                                .with_timeout_ms(timeout_ms),
                         )
                     }
-                    _ => continue,
-                };
-                clients.push(provider);
-            }
+                }
+                "nvidia" | "nim" => {
+                    let model = p
+                        .default_model
+                        .as_deref()
+                        .unwrap_or("nvidia/nemotron-3.5-lightning-30b-a3b");
+                    let base = p
+                        .base_url
+                        .as_deref()
+                        .unwrap_or("https://integrate.api.nvidia.com/v1");
+                    info!("Creating NVIDIA NIM provider: model={}, base_url={}", model, base);
+                    Arc::new(
+                        OpenAiProvider::new(key, model)
+                            .with_base_url(base)
+                            .with_timeout_ms(timeout_ms),
+                    )
+                }
+                "openai" | "openai-compatible" | "local" | "ollama" => {
+                    let model = p.default_model.as_deref().unwrap_or("gpt-4o");
+                    if p.base_url.is_none() && is_gemini_hint {
+                        info!(
+                            "Provider '{}' uses Gemini model '{}' without base_url — routing to native GeminiProvider",
+                            p.name, model
+                        );
+                        Arc::new(GeminiProvider::new(key, model).with_timeout_ms(timeout_ms))
+                    } else {
+                        let default_base = if is_nvidia_hint {
+                            "https://integrate.api.nvidia.com/v1"
+                        } else if matches!(ptype.as_str(), "local" | "ollama") {
+                            "http://127.0.0.1:11434/v1"
+                        } else {
+                            "https://api.openai.com/v1"
+                        };
+                        let base = p.base_url.as_deref().unwrap_or(default_base);
+                        info!("Creating OpenAI-compat provider: model={}, base_url={}", model, base);
+                        Arc::new(
+                            OpenAiProvider::new(key, model)
+                                .with_base_url(base)
+                                .with_timeout_ms(timeout_ms),
+                        )
+                    }
+                }
+                "anthropic" => {
+                    let model = p.default_model.as_deref().unwrap_or("claude-3-5-sonnet-20241022");
+                    let mut prov = AnthropicProvider::new(key, model).with_timeout_ms(timeout_ms);
+                    if let Some(ref base) = p.base_url {
+                        prov = prov.with_base_url(base);
+                    }
+                    Arc::new(prov)
+                }
+                "openai-responses" | "responses" => {
+                    let model = p.default_model.as_deref().unwrap_or("gpt-4o");
+                    Arc::new(
+                        rustclaw_provider::OpenAiResponsesProvider::new(key, model)
+                            .with_base_url(p.base_url.as_deref().unwrap_or("https://api.openai.com"))
+                            .with_timeout_ms(timeout_ms),
+                    )
+                }
+                other => {
+                    let model = p.default_model.as_deref().unwrap_or("gpt-4o");
+                    let base = p.base_url.as_deref().unwrap_or("https://api.openai.com/v1");
+                    warn!(
+                        "Unknown provider_type '{}' for provider '{}' — falling back to OpenAI-compatible ({})",
+                        other, p.name, base
+                    );
+                    Arc::new(
+                        OpenAiProvider::new(key, model)
+                            .with_base_url(base)
+                            .with_timeout_ms(timeout_ms),
+                    )
+                }
+            };
+            clients.push(provider);
         }
         if clients.is_empty() {
             warn!("No provider configured - API key missing or no providers defined");
@@ -1316,7 +1442,7 @@ async fn meeting_lookup_handler(
     let question = payload["question"].as_str().unwrap_or("").trim();
     let evidence = payload["evidence"].as_array();
     let material = payload.to_string();
-    if question.is_empty() || evidence.map_or(true, |items| items.is_empty() || items.len() > 4) || material.len() > 32_000 {
+    if question.is_empty() || evidence.is_none_or(|items| items.is_empty() || items.len() > 4) || material.len() > 32_000 {
         return (StatusCode::BAD_REQUEST, api_error("invalid lookup request"));
     }
     match state.agent.lookup_meeting(&material).await {
@@ -2226,15 +2352,39 @@ mod tests {
         assert!(body.contains("current_version"));
     }
 
-#[test]
-fn test_envelope_creation() {
-let message = Message {
-role: Role::User,
-content: Content::text("hello"),
-};
-let envelope = Envelope::new("http", "session-123", message);
-assert_eq!(envelope.channel, "http");
-assert_eq!(envelope.session_key, "session-123");
-assert!(!envelope.id.is_empty());
-}
+    #[test]
+    fn test_envelope_creation() {
+        let message = Message {
+            role: Role::User,
+            content: Content::text("hello"),
+        };
+        let envelope = Envelope::new("http", "session-123", message);
+        assert_eq!(envelope.channel, "http");
+        assert_eq!(envelope.session_key, "session-123");
+        assert!(!envelope.id.is_empty());
+    }
+
+    #[test]
+    fn test_create_provider_client_supports_gemini_and_nvidia_together() {
+        let providers = vec![
+            ProviderConfig {
+                name: "gemini".to_string(),
+                provider_type: "google".to_string(),
+                api_key: Some("AIza-fake-key".to_string()),
+                base_url: None,
+                default_model: Some("gemini-4-hydrogen".to_string()),
+                timeout_ms: Some(30_000),
+            },
+            ProviderConfig {
+                name: "nvidia".to_string(),
+                provider_type: "nvidia".to_string(),
+                api_key: Some("nvapi-fake-key".to_string()),
+                base_url: None,
+                default_model: Some("nvidia/nemotron-3.5-lightning-30b-a3b".to_string()),
+                timeout_ms: Some(45_000),
+            },
+        ];
+        let client = Gateway::create_provider_client(&providers);
+        assert!(client.is_configured(), "gemini + nvidia providers must both register");
+    }
 }

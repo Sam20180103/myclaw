@@ -174,6 +174,52 @@ pub enum ProviderError {
     ParseError(String),
 }
 
+pub const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 90_000;
+
+fn build_http_client(timeout_ms: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_millis(timeout_ms.max(1_000)))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// 剥离推理模型 (如 Nemotron 3.5 / Qwen3 / DeepSeek-R1) 输出文本中的 `<think>...</think>` 思考块。
+/// 返回 `(思考摘要, 干净的用户可见正文)`。即使 `<think>` 因 max_tokens 未闭合也能安全剥离。
+pub fn strip_thinking_blocks(input: &str) -> (Option<String>, String) {
+    let mut thoughts: Vec<String> = Vec::new();
+    let mut cleaned = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(start) = rest.find("<think>") {
+        cleaned.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            let thought = after_open[..end].trim();
+            if !thought.is_empty() {
+                thoughts.push(thought.to_string());
+            }
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            // 未闭合的 <think> (token 耗尽截断): 全部归入思考内容,不吐给用户
+            let thought = after_open.trim();
+            if !thought.is_empty() {
+                thoughts.push(thought.to_string());
+            }
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let thinking = if thoughts.is_empty() {
+        None
+    } else {
+        Some(thoughts.join("\n\n"))
+    };
+    (thinking, cleaned.trim().to_string())
+}
+
 pub struct OpenAiProvider {
     api_key: String,
     base_url: String,
@@ -187,7 +233,7 @@ impl OpenAiProvider {
             api_key,
             base_url: "https://api.openai.com".to_string(),
             model: model.to_string(),
-            client: reqwest::Client::new(),
+            client: build_http_client(DEFAULT_PROVIDER_TIMEOUT_MS),
         }
     }
 
@@ -199,6 +245,62 @@ impl OpenAiProvider {
     pub fn with_model(mut self, model: &str) -> Self {
         self.model = model.to_string();
         self
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.client = build_http_client(timeout_ms);
+        self
+    }
+
+    /// 是否指向 Google Gemini 的 OpenAI 兼容层 (决定是否回传 thought_signature 及清洗无签名历史)。
+    pub fn is_gemini_endpoint(&self) -> bool {
+        let base_lower = self.base_url.to_lowercase();
+        let model_lower = self.model.to_lowercase();
+        base_lower.contains("generativelanguage.googleapis.com")
+            || model_lower.starts_with("gemini")
+            || model_lower.contains("/gemini")
+    }
+
+    /// 归一化 OpenAI 兼容层的 `/chat/completions` URL:
+    /// - `https://api.openai.com` / `https://integrate.api.nvidia.com` → 自动补 `/v1/chat/completions`
+    /// - 已带 `/v1`、`/v1beta/openai`、`/openai`、`/v4` 等版本路径 → 直接补 `/chat/completions`
+    /// - Google `generativelanguage.googleapis.com` 未带 `/openai` → 自动补 `/v1beta/openai/chat/completions`
+    pub fn chat_completions_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/chat/completions") {
+            return base.to_string();
+        }
+        if base.contains("generativelanguage.googleapis.com") && !base.contains("/openai") {
+            let root = base.trim_end_matches("/v1beta").trim_end_matches("/v1");
+            return format!("{}/v1beta/openai/chat/completions", root);
+        }
+        let has_version_segment = ["/v1", "/v2", "/v3", "/v4", "/openai"]
+            .iter()
+            .any(|suffix| base.ends_with(suffix));
+        if has_version_segment {
+            format!("{}/chat/completions", base)
+        } else {
+            format!("{}/v1/chat/completions", base)
+        }
+    }
+
+    pub fn models_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/models") {
+            return base.to_string();
+        }
+        if base.contains("generativelanguage.googleapis.com") && !base.contains("/openai") {
+            let root = base.trim_end_matches("/v1beta").trim_end_matches("/v1");
+            return format!("{}/v1beta/openai/models", root);
+        }
+        let has_version_segment = ["/v1", "/v2", "/v3", "/v4", "/openai"]
+            .iter()
+            .any(|suffix| base.ends_with(suffix));
+        if has_version_segment {
+            format!("{}/models", base)
+        } else {
+            format!("{}/v1/models", base)
+        }
     }
 }
 
@@ -215,35 +317,54 @@ struct OpenAiMessage {
     tool_call_id: Option<String>,
 }
 
-/// C1: 将内部 Message 映射为 OpenAI 消息,正确处理 tool_calls / tool 角色。
+/// C1: 将内部 Message 映射为 OpenAI 消息 (默认保留 thought_signature 供单测与 Gemini 兼容路径使用)。
+#[allow(dead_code)]
 fn openai_message(m: &Message) -> OpenAiMessage {
+    openai_message_with_opts(m, true)
+}
+
+fn openai_message_with_opts(m: &Message, include_gemini_signature: bool) -> OpenAiMessage {
     use rustclaw_protocol::Content;
     match &m.content {
-        Content::ToolUse { tool_calls, text } => OpenAiMessage {
-            role: "assistant".to_string(),
-            content: serde_json::Value::String(text.clone().unwrap_or_default()),
-            tool_calls: Some(
-                tool_calls
-                    .iter()
-                    .map(|tc| {
-                        let mut call = serde_json::json!({
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                // OpenAI 要求 arguments 为 JSON 字符串
-                                "arguments": tc.arguments.to_string(),
+        Content::ToolUse { tool_calls, text } => {
+            let clean_text = text
+                .as_deref()
+                .map(|t| strip_thinking_blocks(t).1)
+                .filter(|t| !t.is_empty());
+            let content_val = match clean_text {
+                Some(t) => serde_json::Value::String(t),
+                None => serde_json::Value::Null,
+            };
+            OpenAiMessage {
+                role: "assistant".to_string(),
+                content: content_val,
+                tool_calls: Some(
+                    tool_calls
+                        .iter()
+                        .map(|tc| {
+                            let mut call = serde_json::json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    // OpenAI 要求 arguments 为 JSON 字符串
+                                    "arguments": tc.arguments.to_string(),
+                                }
+                            });
+                            if include_gemini_signature {
+                                if let Some(signature) = &tc.thought_signature {
+                                    call["extra_content"] = serde_json::json!({
+                                        "google": { "thought_signature": signature }
+                                    });
+                                }
                             }
-                        });
-                        if let Some(signature) = &tc.thought_signature {
-                            call["extra_content"] = serde_json::json!({"google":{"thought_signature":signature}});
-                        }
-                        call
-                    })
-                    .collect(),
-            ),
-            tool_call_id: None,
-        },
+                            call
+                        })
+                        .collect(),
+                ),
+                tool_call_id: None,
+            }
+        }
         Content::ToolResult { tool_call_id, output, .. } => OpenAiMessage {
             role: "tool".to_string(),
             content: serde_json::Value::String(output.clone()),
@@ -257,14 +378,101 @@ fn openai_message(m: &Message) -> OpenAiMessage {
                 rustclaw_protocol::Role::System => "system",
                 rustclaw_protocol::Role::Tool => "tool",
             };
+            let content = if m.role == rustclaw_protocol::Role::Assistant {
+                if let Content::Text(s) = other {
+                    serde_json::Value::String(strip_thinking_blocks(s).1)
+                } else {
+                    openai_content(other)
+                }
+            } else {
+                openai_content(other)
+            };
             OpenAiMessage {
                 role: role.to_string(),
-                content: openai_content(other),
+                content,
                 tool_calls: None,
                 tool_call_id: None,
             }
         }
     }
+}
+
+/// 按目标 Provider 清洗并序列化历史:
+/// - 非 Gemini 端点 (如 NVIDIA NIM / OpenAI): 剥离 `extra_content.google.thought_signature`,避免 vLLM/NIM 400;
+/// - Gemini 端点 (如 `gemini-4-hydrogen`): 若会话中混有其它降级模型产生的无签名 `ToolUse`,
+///   将其与配对 `ToolResult` 折叠为普通对话文本,防止 Gemini 因缺少 `thought_signature` 直接返回 HTTP 400。
+fn openai_messages_for_target(messages: &[Message], is_gemini: bool) -> Vec<OpenAiMessage> {
+    use rustclaw_protocol::Content;
+    if !is_gemini {
+        return messages
+            .iter()
+            .map(|m| openai_message_with_opts(m, false))
+            .collect();
+    }
+
+    let mut unsigned_ids = std::collections::HashSet::new();
+    for m in messages {
+        if let Content::ToolUse { tool_calls, .. } = &m.content {
+            let has_any_sig = tool_calls.iter().any(|tc| tc.thought_signature.is_some());
+            if !has_any_sig {
+                for tc in tool_calls {
+                    unsigned_ids.insert(tc.id.clone());
+                }
+            }
+        }
+    }
+
+    if unsigned_ids.is_empty() {
+        return messages
+            .iter()
+            .map(|m| openai_message_with_opts(m, true))
+            .collect();
+    }
+
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        match &m.content {
+            Content::ToolUse { tool_calls, text }
+                if tool_calls.iter().all(|tc| unsigned_ids.contains(&tc.id)) =>
+            {
+                let summary_calls: Vec<String> = tool_calls
+                    .iter()
+                    .map(|tc| format!("{}({})", tc.name, tc.arguments))
+                    .collect();
+                let mut body = text
+                    .as_deref()
+                    .map(|t| strip_thinking_blocks(t).1)
+                    .unwrap_or_default();
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&format!("[已执行工具调用: {}]", summary_calls.join(", ")));
+                out.push(OpenAiMessage {
+                    role: "assistant".to_string(),
+                    content: serde_json::Value::String(body),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+            Content::ToolResult {
+                tool_call_id,
+                name,
+                output,
+            } if unsigned_ids.contains(tool_call_id) => {
+                out.push(OpenAiMessage {
+                    role: "user".to_string(),
+                    content: serde_json::Value::String(format!(
+                        "[工具 {} 返回结果]\n{}",
+                        name, output
+                    )),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+            _ => out.push(openai_message_with_opts(m, true)),
+        }
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -295,6 +503,9 @@ struct OpenAiChoice {
 struct OpenAiMessageResponse {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<OpenAiToolCall>>,
 }
@@ -527,22 +738,18 @@ fn extract_tool_calls(response: &OpenAiResponse) -> Vec<serde_json::Value> {
 #[async_trait]
 impl LlmProvider for OpenAiProvider {
     async fn complete(&self, messages: Vec<Message>) -> Result<String, ProviderError> {
-        let openai_messages: Vec<OpenAiMessage> = messages
-            .iter()
-            .map(openai_message)
-            .collect();
+        let openai_messages = openai_messages_for_target(&messages, self.is_gemini_endpoint());
 
         let request = OpenAiRequest {
             model: self.model.clone(),
             messages: openai_messages,
-            max_tokens: Some(4096),
-            temperature: Some(0.7),
+            max_tokens: Some(8192),
+            temperature: Some(0.5),
             stream: false,
             tools: None,
         };
 
-        let base = self.base_url.trim_end_matches('/');
-        let url = format!("{}/chat/completions", base);
+        let url = self.chat_completions_url();
         
         let response = self.client
             .post(&url)
@@ -553,8 +760,12 @@ impl LlmProvider for OpenAiProvider {
             .await
             .map_err(|e| ProviderError::ApiError(e.to_string()))?;
 
-        if response.status().as_u16() == 429 {
+        let code = response.status().as_u16();
+        if code == 429 {
             return Err(ProviderError::RateLimited);
+        }
+        if code == 401 || code == 403 {
+            return Err(ProviderError::AuthError);
         }
         if !response.status().is_success() {
             let status = response.status();
@@ -572,31 +783,28 @@ impl LlmProvider for OpenAiProvider {
             u.record(&self.model);
         }
 
-        response
+        let raw = response
             .choices
             .first()
             .and_then(|c| c.message.content.clone())
-            .ok_or_else(|| ProviderError::ParseError("No choices in response".to_string()))
+            .ok_or_else(|| ProviderError::ParseError("No choices in response".to_string()))?;
+        Ok(strip_thinking_blocks(&raw).1)
     }
 
 
     async fn complete_with_tools(&self, messages: Vec<Message>, tools: Vec<serde_json::Value>) -> Result<(String, Vec<serde_json::Value>), ProviderError> {
-        let openai_messages: Vec<OpenAiMessage> = messages
-            .iter()
-            .map(openai_message)
-            .collect();
+        let openai_messages = openai_messages_for_target(&messages, self.is_gemini_endpoint());
 
         let request = OpenAiRequest {
             model: self.model.clone(),
             messages: openai_messages,
-            max_tokens: Some(4096),
-            temperature: Some(0.7),
+            max_tokens: Some(8192),
+            temperature: Some(0.3),
             stream: false,
             tools: (!tools.is_empty()).then_some(tools),
         };
 
-        let base = self.base_url.trim_end_matches('/');
-        let url = format!("{}/chat/completions", base);
+        let url = self.chat_completions_url();
         
         let response = self.client
             .post(&url)
@@ -607,8 +815,12 @@ impl LlmProvider for OpenAiProvider {
             .await
             .map_err(|e| ProviderError::ApiError(e.to_string()))?;
 
-        if response.status().as_u16() == 429 {
+        let code = response.status().as_u16();
+        if code == 429 {
             return Err(ProviderError::RateLimited);
+        }
+        if code == 401 || code == 403 {
+            return Err(ProviderError::AuthError);
         }
         if !response.status().is_success() {
             let status = response.status();
@@ -640,22 +852,18 @@ impl LlmProvider for OpenAiProvider {
         use async_stream::stream;
         use futures_util::stream::StreamExt;
         
-        let openai_messages: Vec<OpenAiMessage> = messages
-            .iter()
-            .map(openai_message)
-            .collect();
+        let openai_messages = openai_messages_for_target(&messages, self.is_gemini_endpoint());
 
         let request = OpenAiRequest {
             model: self.model.clone(),
             messages: openai_messages,
-            max_tokens: Some(4096),
-            temperature: Some(0.7),
+            max_tokens: Some(8192),
+            temperature: Some(0.5),
             stream: true,
             tools: None,
         };
 
-        let base = self.base_url.trim_end_matches('/');
-        let url = format!("{}/chat/completions", base);
+        let url = self.chat_completions_url();
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         
@@ -729,7 +937,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
-        let url = format!("{}/v1/models", self.base_url);
+        let url = self.models_url();
         
         let response = self.client
             .get(&url)
@@ -770,7 +978,7 @@ impl AnthropicProvider {
             api_key,
             base_url: "https://api.anthropic.com".to_string(),
             model: model.to_string(),
-            client: reqwest::Client::new(),
+            client: build_http_client(DEFAULT_PROVIDER_TIMEOUT_MS),
         }
     }
 
@@ -781,6 +989,11 @@ impl AnthropicProvider {
 
     pub fn with_model(mut self, model: &str) -> Self {
         self.model = model.to_string();
+        self
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.client = build_http_client(timeout_ms);
         self
     }
 }
@@ -1072,7 +1285,7 @@ impl NvProvider {
             api_key,
             base_url: "https://integrate.api.nvidia.com".to_string(),
             model: model.to_string(),
-            client: reqwest::Client::new(),
+            client: build_http_client(DEFAULT_PROVIDER_TIMEOUT_MS),
         }
     }
 
@@ -1085,27 +1298,37 @@ impl NvProvider {
         self.model = model.to_string();
         self
     }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.client = build_http_client(timeout_ms);
+        self
+    }
+
+    fn chat_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{}/chat/completions", base)
+        } else {
+            format!("{}/v1/chat/completions", base)
+        }
+    }
 }
 
 #[async_trait]
 impl LlmProvider for NvProvider {
     async fn complete(&self, messages: Vec<Message>) -> Result<String, ProviderError> {
-        let openai_messages: Vec<OpenAiMessage> = messages
-            .iter()
-            .map(openai_message)
-            .collect();
+        let openai_messages = openai_messages_for_target(&messages, false);
 
         let request = OpenAiRequest {
             model: self.model.clone(),
             messages: openai_messages,
-            max_tokens: Some(4096),
-            temperature: Some(0.7),
+            max_tokens: Some(8192),
+            temperature: Some(0.5),
             stream: false,
             tools: None,
         };
 
-        let base = self.base_url.trim_end_matches('/');
-        let url = format!("{}/v1/chat/completions", base);
+        let url = self.chat_url();
         
         let response = self.client
             .post(&url)
@@ -1116,6 +1339,13 @@ impl LlmProvider for NvProvider {
             .await
             .map_err(|e| ProviderError::ApiError(e.to_string()))?;
 
+        let code = response.status().as_u16();
+        if code == 429 {
+            return Err(ProviderError::RateLimited);
+        }
+        if code == 401 || code == 403 {
+            return Err(ProviderError::AuthError);
+        }
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -1125,6 +1355,8 @@ impl LlmProvider for NvProvider {
         #[derive(Deserialize)]
         struct NvResponse {
             choices: Vec<NvChoice>,
+            #[serde(default)]
+            usage: Option<ApiUsage>,
         }
         
         #[derive(Deserialize)]
@@ -1137,31 +1369,32 @@ impl LlmProvider for NvProvider {
             .await
             .map_err(|e| ProviderError::ParseError(e.to_string()))?;
 
-        response
+        if let Some(ref u) = response.usage {
+            u.record(&self.model);
+        }
+
+        let raw = response
             .choices
             .first()
             .and_then(|c| c.message.content.clone())
-            .ok_or_else(|| ProviderError::ParseError("No choices in response".to_string()))
+            .ok_or_else(|| ProviderError::ParseError("No choices in response".to_string()))?;
+        Ok(strip_thinking_blocks(&raw).1)
     }
 
 
     async fn complete_with_tools(&self, messages: Vec<Message>, tools: Vec<serde_json::Value>) -> Result<(String, Vec<serde_json::Value>), ProviderError> {
-        let openai_messages: Vec<OpenAiMessage> = messages
-            .iter()
-            .map(openai_message)
-            .collect();
+        let openai_messages = openai_messages_for_target(&messages, false);
 
         let request = OpenAiRequest {
             model: self.model.clone(),
             messages: openai_messages,
-            max_tokens: Some(4096),
-            temperature: Some(0.7),
+            max_tokens: Some(8192),
+            temperature: Some(0.3),
             stream: false,
-            tools: Some(tools),
+            tools: (!tools.is_empty()).then_some(tools),
         };
 
-        let base = self.base_url.trim_end_matches('/');
-        let url = format!("{}/v1/chat/completions", base);
+        let url = self.chat_url();
         
         let response = self.client
             .post(&url)
@@ -1172,6 +1405,13 @@ impl LlmProvider for NvProvider {
             .await
             .map_err(|e| ProviderError::ApiError(e.to_string()))?;
 
+        let code = response.status().as_u16();
+        if code == 429 {
+            return Err(ProviderError::RateLimited);
+        }
+        if code == 401 || code == 403 {
+            return Err(ProviderError::AuthError);
+        }
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -1202,22 +1442,18 @@ impl LlmProvider for NvProvider {
         use async_stream::stream;
         use futures_util::stream::StreamExt;
         
-        let openai_messages: Vec<OpenAiMessage> = messages
-            .iter()
-            .map(openai_message)
-            .collect();
+        let openai_messages = openai_messages_for_target(&messages, false);
 
         let request = OpenAiRequest {
             model: self.model.clone(),
             messages: openai_messages,
-            max_tokens: Some(4096),
-            temperature: Some(0.7),
+            max_tokens: Some(8192),
+            temperature: Some(0.5),
             stream: true,
             tools: None,
         };
 
-        let base = self.base_url.trim_end_matches('/');
-        let url = format!("{}/v1/chat/completions", base);
+        let url = self.chat_url();
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         
@@ -1324,7 +1560,7 @@ impl OpenAiResponsesProvider {
             api_key,
             base_url: "https://api.openai.com".to_string(),
             model: model.to_string(),
-            client: reqwest::Client::new(),
+            client: build_http_client(DEFAULT_PROVIDER_TIMEOUT_MS),
         }
     }
 
@@ -1333,8 +1569,18 @@ impl OpenAiResponsesProvider {
         self
     }
 
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.client = build_http_client(timeout_ms);
+        self
+    }
+
     async fn call(&self, body: serde_json::Value) -> Result<serde_json::Value, ProviderError> {
-        let url = format!("{}/v1/responses", self.base_url.trim_end_matches('/'));
+        let base = self.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1") {
+            format!("{}/responses", base)
+        } else {
+            format!("{}/v1/responses", base)
+        };
         let response = self
             .client
             .post(&url)
@@ -1344,6 +1590,13 @@ impl OpenAiResponsesProvider {
             .send()
             .await
             .map_err(|e| ProviderError::ApiError(e.to_string()))?;
+        let code = response.status().as_u16();
+        if code == 429 {
+            return Err(ProviderError::RateLimited);
+        }
+        if code == 401 || code == 403 {
+            return Err(ProviderError::AuthError);
+        }
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
@@ -1509,6 +1762,482 @@ impl LlmProvider for OpenAiResponsesProvider {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Google Gemini 原生 API Provider (/v1beta/models/{model}:generateContent)
+// ---------------------------------------------------------------------------
+
+/// 原生 Google Gemini Provider (`provider_type = "gemini" | "google"`):
+/// - 直接调用 `/v1beta/models/{model}:generateContent`,使用 `x-goog-api-key` 认证;
+/// - 原生保持 `thoughtSignature` 与 `functionCall` / `functionResponse` 结构,不经过有损兼容层;
+/// - 自动清洗其它降级模型 (如 NVIDIA Nemotron) 留下的无签名历史工具调用,彻底杜绝 Gemini 4 Hydrogen HTTP 400;
+/// - 自动剥离 Gemini 拒绝的 JSON Schema 扩展关键字 (`additionalProperties`, `$schema`)。
+pub struct GeminiProvider {
+    api_key: String,
+    base_url: String,
+    model: String,
+    client: reqwest::Client,
+}
+
+impl GeminiProvider {
+    pub fn new(api_key: String, model: &str) -> Self {
+        Self {
+            api_key,
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            model: model.trim_start_matches("models/").to_string(),
+            client: build_http_client(DEFAULT_PROVIDER_TIMEOUT_MS),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: &str) -> Self {
+        let cleaned = base_url
+            .trim_end_matches('/')
+            .trim_end_matches("/openai")
+            .trim_end_matches("/v1beta")
+            .trim_end_matches("/v1");
+        if !cleaned.is_empty() {
+            self.base_url = cleaned.to_string();
+        }
+        self
+    }
+
+    pub fn with_model(mut self, model: &str) -> Self {
+        self.model = model.trim_start_matches("models/").to_string();
+        self
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.client = build_http_client(timeout_ms);
+        self
+    }
+
+    fn endpoint_url(&self) -> String {
+        format!(
+            "{}/v1beta/models/{}:generateContent",
+            self.base_url.trim_end_matches('/'),
+            self.model
+        )
+    }
+
+    async fn call_api(&self, body: &serde_json::Value) -> Result<serde_json::Value, ProviderError> {
+        let response = self
+            .client
+            .post(self.endpoint_url())
+            .header("x-goog-api-key", &self.api_key)
+            .header("Content-Type", "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| ProviderError::ApiError(e.to_string()))?;
+
+        let code = response.status().as_u16();
+        if code == 429 {
+            return Err(ProviderError::RateLimited);
+        }
+        if code == 401 || code == 403 {
+            return Err(ProviderError::AuthError);
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(ProviderError::ApiError(format!("Status {}: {}", status, text)));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| ProviderError::ParseError(e.to_string()))?;
+
+        if let Some(usage) = json.get("usageMetadata") {
+            let prompt = usage
+                .get("promptTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let completion = usage
+                .get("candidatesTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            if prompt > 0 || completion > 0 {
+                record_usage(&self.model, prompt, completion);
+            }
+        }
+
+        Ok(json)
+    }
+}
+
+/// 递归清理 Gemini functionDeclarations.parameters 不支持的 JSON Schema 字段。
+fn sanitize_gemini_schema(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(k.as_str(), "additionalProperties" | "$schema" | "default" | "examples") {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_gemini_schema(v));
+            }
+            if !out.contains_key("type") && out.contains_key("properties") {
+                out.insert("type".to_string(), serde_json::Value::String("object".to_string()));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sanitize_gemini_schema).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// 将 OpenAI 风格工具定义数组转为 Gemini `tools: [{ functionDeclarations: [...] }]`。
+fn gemini_tools_payload(tools: &[serde_json::Value]) -> Option<serde_json::Value> {
+    if tools.is_empty() {
+        return None;
+    }
+    let mut decls = Vec::with_capacity(tools.len());
+    for t in tools {
+        let func = t.get("function").unwrap_or(t);
+        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let desc = func.get("description").and_then(|v| v.as_str()).unwrap_or("");
+        let mut decl = serde_json::json!({
+            "name": name,
+            "description": desc,
+        });
+        if let Some(params) = func.get("parameters") {
+            let cleaned = sanitize_gemini_schema(params);
+            let has_props = cleaned
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|p| !p.is_empty())
+                .unwrap_or(false);
+            if has_props {
+                decl["parameters"] = cleaned;
+            }
+        }
+        decls.push(decl);
+    }
+    if decls.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!([{ "functionDeclarations": decls }]))
+    }
+}
+
+/// 将内部会话历史转换为 Gemini `(systemInstruction, contents)`:
+/// - 提取前导 System 消息到 `systemInstruction`;
+/// - 保持已签名的 `functionCall` + `thoughtSignature` 与 `functionResponse`;
+/// - 对无 `thought_signature` 的跨模型历史 `ToolUse`/`ToolResult` 自动降级为文本块,避免 Gemini 4 Hydrogen 报 400;
+/// - 合并相邻同角色 (`user` / `model`) 回合,满足 Gemini 严格交替约束。
+fn build_gemini_contents(
+    messages: &[Message],
+) -> (Option<serde_json::Value>, Vec<serde_json::Value>) {
+    use rustclaw_protocol::{Content, Role};
+
+    let mut unsigned_ids = std::collections::HashSet::new();
+    for m in messages {
+        if let Content::ToolUse { tool_calls, .. } = &m.content {
+            let has_any_sig = tool_calls.iter().any(|tc| tc.thought_signature.is_some());
+            if !has_any_sig {
+                for tc in tool_calls {
+                    unsigned_ids.insert(tc.id.clone());
+                }
+            }
+        }
+    }
+
+    let mut system_parts: Vec<serde_json::Value> = Vec::new();
+    let mut raw_turns: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    let mut in_system_prefix = true;
+
+    for m in messages {
+        if in_system_prefix && m.role == Role::System {
+            let text = match &m.content {
+                Content::Text(s) => s.clone(),
+                Content::Structured { text, .. } => text.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            if !text.trim().is_empty() {
+                system_parts.push(serde_json::json!({ "text": text }));
+            }
+            continue;
+        }
+        in_system_prefix = false;
+
+        match &m.content {
+            Content::ToolUse { tool_calls, text } => {
+                if tool_calls.iter().all(|tc| unsigned_ids.contains(&tc.id)) {
+                    let calls_desc: Vec<String> = tool_calls
+                        .iter()
+                        .map(|tc| format!("{}({})", tc.name, tc.arguments))
+                        .collect();
+                    let mut summary = text
+                        .as_deref()
+                        .map(|t| strip_thinking_blocks(t).1)
+                        .unwrap_or_default();
+                    if !summary.is_empty() {
+                        summary.push('\n');
+                    }
+                    summary.push_str(&format!("[已执行工具调用: {}]", calls_desc.join(", ")));
+                    raw_turns.push(("model".to_string(), vec![serde_json::json!({ "text": summary })]));
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(t) = text
+                        .as_deref()
+                        .map(|t| strip_thinking_blocks(t).1)
+                        .filter(|t| !t.is_empty())
+                    {
+                        parts.push(serde_json::json!({ "text": t }));
+                    }
+                    for tc in tool_calls {
+                        let mut part = serde_json::json!({
+                            "functionCall": {
+                                "name": tc.name,
+                                "args": tc.arguments,
+                            }
+                        });
+                        if let Some(sig) = &tc.thought_signature {
+                            part["thoughtSignature"] = serde_json::Value::String(sig.clone());
+                        }
+                        parts.push(part);
+                    }
+                    raw_turns.push(("model".to_string(), parts));
+                }
+            }
+            Content::ToolResult {
+                tool_call_id,
+                name,
+                output,
+            } => {
+                if unsigned_ids.contains(tool_call_id) {
+                    raw_turns.push((
+                        "user".to_string(),
+                        vec![serde_json::json!({
+                            "text": format!("[工具 {} 返回结果]\n{}", name, output)
+                        })],
+                    ));
+                } else {
+                    let resp_obj = match serde_json::from_str::<serde_json::Value>(output) {
+                        Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                        Ok(other) => serde_json::json!({ "result": other }),
+                        Err(_) => serde_json::json!({ "result": output }),
+                    };
+                    raw_turns.push((
+                        "user".to_string(),
+                        vec![serde_json::json!({
+                            "functionResponse": {
+                                "name": name,
+                                "response": resp_obj,
+                            }
+                        })],
+                    ));
+                }
+            }
+            Content::Image {
+                image_data,
+                image_type,
+                description,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(desc) = description.as_deref().filter(|d| !d.is_empty()) {
+                    parts.push(serde_json::json!({ "text": desc }));
+                }
+                if image_data.starts_with("http://") || image_data.starts_with("https://") {
+                    parts.push(serde_json::json!({ "text": format!("[Image URL: {}]", image_data) }));
+                } else {
+                    let b64 = if image_data.starts_with("data:") {
+                        image_data.rsplit(',').next().unwrap_or(image_data)
+                    } else {
+                        image_data.as_str()
+                    };
+                    parts.push(serde_json::json!({
+                        "inlineData": {
+                            "mimeType": format!("image/{}", normalize_image_format(image_type)),
+                            "data": b64,
+                        }
+                    }));
+                }
+                let role = if m.role == Role::Assistant { "model" } else { "user" };
+                raw_turns.push((role.to_string(), parts));
+            }
+            other => {
+                let text = match other {
+                    Content::Text(s) => s.clone(),
+                    Content::Structured { text, .. } => text.clone().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let cleaned = if m.role == Role::Assistant {
+                    strip_thinking_blocks(&text).1
+                } else if m.role == Role::System {
+                    format!("[系统上下文]\n{}", text)
+                } else {
+                    text
+                };
+                if !cleaned.trim().is_empty() {
+                    let role = if m.role == Role::Assistant { "model" } else { "user" };
+                    raw_turns.push((role.to_string(), vec![serde_json::json!({ "text": cleaned })]));
+                }
+            }
+        }
+    }
+
+    // 合并连续相同 role 的 turn (例如并行多工具的多个 ToolResult 合并进同一个 user turn)
+    let mut merged: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    for (role, mut parts) in raw_turns {
+        if let Some((last_role, last_parts)) = merged.last_mut() {
+            if *last_role == role {
+                last_parts.append(&mut parts);
+                continue;
+            }
+        }
+        merged.push((role, parts));
+    }
+
+    // Gemini 要求首条消息为 user
+    if merged.first().map(|(r, _)| r.as_str()) == Some("model") {
+        merged.insert(
+            0,
+            (
+                "user".to_string(),
+                vec![serde_json::json!({ "text": "[对话上下文继续]" })],
+            ),
+        );
+    }
+
+    let system_instruction = if system_parts.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({ "parts": system_parts }))
+    };
+
+    let contents = merged
+        .into_iter()
+        .map(|(role, parts)| serde_json::json!({ "role": role, "parts": parts }))
+        .collect();
+
+    (system_instruction, contents)
+}
+
+/// 解析 Gemini `generateContent` 响应为 `(用户可见文本, tool_calls)`。
+fn parse_gemini_response(json: &serde_json::Value) -> Result<(String, Vec<serde_json::Value>), ProviderError> {
+    let mut visible_text = String::new();
+    let mut tool_calls = Vec::new();
+    let mut pending_thought_sig: Option<String> = None;
+
+    let parts = json
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array());
+
+    let Some(parts) = parts else {
+        if let Some(reason) = json.pointer("/promptFeedback/blockReason").and_then(|v| v.as_str()) {
+            return Err(ProviderError::ApiError(format!("Gemini blocked prompt: {}", reason)));
+        }
+        return Ok((String::new(), Vec::new()));
+    };
+
+    for (idx, part) in parts.iter().enumerate() {
+        let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+        let part_sig = part
+            .get("thoughtSignature")
+            .or_else(|| part.get("thought_signature"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+
+        if let Some(fc) = part.get("functionCall") {
+            let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = fc
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let mut call = serde_json::json!({
+                "id": format!("gemini_call_{}_{}", idx, name),
+                "name": name,
+                "arguments": args,
+            });
+            if let Some(sig) = part_sig.or_else(|| pending_thought_sig.take()) {
+                call["thought_signature"] = serde_json::Value::String(sig);
+            }
+            tool_calls.push(call);
+            continue;
+        }
+
+        if is_thought {
+            if part_sig.is_some() {
+                pending_thought_sig = part_sig;
+            }
+            continue;
+        }
+
+        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+            visible_text.push_str(t);
+        }
+        if part_sig.is_some() {
+            pending_thought_sig = part_sig;
+        }
+    }
+
+    Ok((strip_thinking_blocks(&visible_text).1, tool_calls))
+}
+
+#[async_trait]
+impl LlmProvider for GeminiProvider {
+    async fn complete(&self, messages: Vec<Message>) -> Result<String, ProviderError> {
+        let (system_instruction, contents) = build_gemini_contents(&messages);
+        let mut body = serde_json::json!({
+            "contents": contents,
+            "generationConfig": {
+                "temperature": 0.4,
+                "maxOutputTokens": 8192,
+            }
+        });
+        if let Some(sys) = system_instruction {
+            body["systemInstruction"] = sys;
+        }
+        let resp = self.call_api(&body).await?;
+        let (text, _) = parse_gemini_response(&resp)?;
+        Ok(text)
+    }
+
+    async fn complete_with_tools(
+        &self,
+        messages: Vec<Message>,
+        tools: Vec<serde_json::Value>,
+    ) -> Result<(String, Vec<serde_json::Value>), ProviderError> {
+        let (system_instruction, contents) = build_gemini_contents(&messages);
+        let mut body = serde_json::json!({
+            "contents": contents,
+            "generationConfig": {
+                "temperature": 0.3,
+                "maxOutputTokens": 8192,
+            }
+        });
+        if let Some(sys) = system_instruction {
+            body["systemInstruction"] = sys;
+        }
+        if let Some(gemini_tools) = gemini_tools_payload(&tools) {
+            body["tools"] = gemini_tools;
+        }
+        let resp = self.call_api(&body).await?;
+        parse_gemini_response(&resp)
+    }
+
+    async fn stream_complete(&self, messages: Vec<Message>) -> TokenStream {
+        match self.complete(messages).await {
+            Ok(text) => Box::pin(futures_util::stream::iter(vec![Ok(text)])),
+            Err(e) => Box::pin(futures_util::stream::iter(vec![Err(e)])),
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        Ok(vec![
+            self.model.clone(),
+            "gemini-4-hydrogen".to_string(),
+            "gemini-2.5-flash".to_string(),
+            "gemini-2.5-pro".to_string(),
+        ])
+    }
+}
+
 /// G3: 某个错误是否值得重试 (限流 / 5xx / 网络瞬断),区别于鉴权/参数/解析等确定性错误。
 fn is_retryable(e: &ProviderError) -> bool {
     match e {
@@ -1521,27 +2250,32 @@ fn is_retryable(e: &ProviderError) -> bool {
     }
 }
 
-/// 多 Provider 客户端 (G3): 持有有序 provider 列表 (主在前,其余为降级备选);
-/// 对可重试错误指数退避重试,耗尽后降级到下一个 provider。
+/// 多 Provider 客户端 (G3 + 熔断冷却): 持有有序 provider 列表 (主在前,其余为降级备选);
+/// - 单 provider 时按 `max_retries` 指数退避重试;
+/// - 多 provider 时带**按 Provider 熔断冷却**:当主模型触发 429 限流 / 鉴权失败 / 连续 5xx 超时时,
+///   自动进入短期冷却窗口并立即秒切到健康的备用模型,避免在多轮工具循环中每一轮都向已限流的模型重复撞墙。
 #[derive(Clone)]
 pub struct ProviderClient {
     providers: Vec<Arc<dyn LlmProvider>>, // 主 provider 在 index 0,后续为 fallback
+    cooldowns: Arc<Vec<std::sync::Mutex<Option<std::time::Instant>>>>,
     max_retries: u32,                     // 单个 provider 的额外重试次数 (退避)
 }
 
 impl ProviderClient {
     /// 向后兼容: 单 provider (或无)。
     pub fn new(provider: Option<Arc<dyn LlmProvider>>) -> Self {
-        Self {
-            providers: provider.into_iter().collect(),
-            max_retries: 2,
-        }
+        let providers: Vec<Arc<dyn LlmProvider>> = provider.into_iter().collect();
+        Self::with_providers(providers)
     }
 
     /// G3: 以有序列表构造 (主 + 降级备选)。
     pub fn with_providers(providers: Vec<Arc<dyn LlmProvider>>) -> Self {
+        let cooldowns = (0..providers.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
         Self {
             providers,
+            cooldowns: Arc::new(cooldowns),
             max_retries: 2,
         }
     }
@@ -1562,7 +2296,40 @@ impl ProviderClient {
         std::time::Duration::from_millis(ms)
     }
 
-    /// 通用执行器: 遍历 provider (降级),每个 provider 内对可重试错误退避重试。
+    fn is_in_cooldown(&self, idx: usize) -> bool {
+        let Some(slot) = self.cooldowns.get(idx) else {
+            return false;
+        };
+        let Ok(mut guard) = slot.lock() else {
+            return false;
+        };
+        match *guard {
+            Some(until) if std::time::Instant::now() < until => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn set_cooldown(&self, idx: usize, duration: std::time::Duration) {
+        if let Some(slot) = self.cooldowns.get(idx) {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(std::time::Instant::now() + duration);
+            }
+        }
+    }
+
+    fn clear_cooldown(&self, idx: usize) {
+        if let Some(slot) = self.cooldowns.get(idx) {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    /// 通用执行器: 遍历健康 provider (熔断跳过 + 降级),每个 provider 内对可重试错误退避重试。
     async fn run<T, F, Fut>(&self, label: &str, mut call: F) -> Result<T, ProviderError>
     where
         F: FnMut(Arc<dyn LlmProvider>) -> Fut,
@@ -1571,13 +2338,43 @@ impl ProviderClient {
         if self.providers.is_empty() {
             return Err(ProviderError::ApiError("No provider configured".to_string()));
         }
+        let multi = self.providers.len() > 1;
+        // 若全部 provider 均处于冷却期,则忽略冷却按序尝试一轮,避免假死
+        let all_cooled = multi && (0..self.providers.len()).all(|i| self.is_in_cooldown(i));
+
         let last_idx = self.providers.len() - 1;
         let mut last_err: Option<ProviderError> = None;
+
         for (idx, provider) in self.providers.iter().enumerate() {
+            if multi && !all_cooled && self.is_in_cooldown(idx) {
+                tracing::debug!("{}: skipping provider[{}] (in cooldown)", label, idx);
+                continue;
+            }
+
+            // 多 provider 模式下,若存在尚未冷却的备选,对 429 直接秒切而非原地苦等 3 次退避
+            let has_healthy_fallback = multi
+                && ((idx + 1)..self.providers.len()).any(|j| all_cooled || !self.is_in_cooldown(j));
+
             for attempt in 0..=self.max_retries {
                 match call(provider.clone()).await {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => {
+                        self.clear_cooldown(idx);
+                        return Ok(v);
+                    }
                     Err(e) => {
+                        if matches!(e, ProviderError::RateLimited) && has_healthy_fallback {
+                            self.set_cooldown(idx, std::time::Duration::from_secs(30));
+                            tracing::warn!(
+                                "{}: provider[{}] rate-limited (429) — cooling down 30s and failing over immediately",
+                                label, idx
+                            );
+                            last_err = Some(e);
+                            break;
+                        }
+                        if matches!(e, ProviderError::AuthError) && multi {
+                            self.set_cooldown(idx, std::time::Duration::from_secs(300));
+                        }
+
                         let retryable = is_retryable(&e);
                         if retryable && attempt < self.max_retries {
                             tracing::warn!(
@@ -1586,6 +2383,16 @@ impl ProviderClient {
                             );
                             tokio::time::sleep(Self::backoff(attempt)).await;
                             continue;
+                        }
+                        if multi && retryable {
+                            self.set_cooldown(
+                                idx,
+                                if matches!(e, ProviderError::RateLimited) {
+                                    std::time::Duration::from_secs(30)
+                                } else {
+                                    std::time::Duration::from_secs(15)
+                                },
+                            );
                         }
                         // 不可重试,或重试已耗尽 → 尝试降级到下一个 provider
                         if idx < last_idx {
@@ -1743,6 +2550,156 @@ mod tests {
         let calls = message.tool_calls.unwrap();
         assert_eq!(calls[0]["extra_content"]["google"]["thought_signature"], "test-sig");
         assert_eq!(calls[0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn test_cross_provider_thought_signature_isolation_and_unsigned_flattening() {
+        use rustclaw_protocol::{Content, Message, Role, ToolCallSpec};
+        let signed_msg = Message::tool_use(
+            vec![ToolCallSpec {
+                thought_signature: Some("gem-sig".into()),
+                id: "c_gem".into(),
+                name: "search_reach".into(),
+                arguments: serde_json::json!({"query": "gpt 6.3"}),
+            }],
+            None,
+        );
+        // 1) 发给 NVIDIA NIM (is_gemini=false) 时必须剥离 extra_content 且空文本为 null
+        let nim_msgs = openai_messages_for_target(&[signed_msg.clone()], false);
+        assert!(nim_msgs[0].content.is_null());
+        let nim_tc = &nim_msgs[0].tool_calls.as_ref().unwrap()[0];
+        assert!(nim_tc.get("extra_content").is_none(), "NIM must not receive google extra_content");
+
+        // 2) 会话中混有 Nemotron 产生的无签名 ToolUse 时,发给 Gemini (is_gemini=true) 必须折叠为普通文本
+        let mixed = vec![
+            Message { role: Role::User, content: Content::text("查佛山天气") },
+            Message::tool_use(
+                vec![ToolCallSpec {
+                    thought_signature: None,
+                    id: "c_nim".into(),
+                    name: "weather_reach".into(),
+                    arguments: serde_json::json!({"location": "佛山"}),
+                }],
+                Some("<think>need weather</think>".into()),
+            ),
+            Message::tool_result("c_nim", "weather_reach", "{\"temp\":18}"),
+            signed_msg,
+            Message::tool_result("c_gem", "search_reach", "ok"),
+        ];
+        let gem_msgs = openai_messages_for_target(&mixed, true);
+        // 无签名的第二、三条已降级为无 tool_calls 的普通文本;有签名的第四条仍保持原生 tool_calls
+        assert!(gem_msgs[1].tool_calls.is_none());
+        assert!(!gem_msgs[1].content.as_str().unwrap().contains("<think>"));
+        assert_eq!(gem_msgs[2].role, "user");
+        assert!(gem_msgs[3].tool_calls.is_some());
+        assert_eq!(
+            gem_msgs[3].tool_calls.as_ref().unwrap()[0]["extra_content"]["google"]["thought_signature"],
+            "gem-sig"
+        );
+    }
+
+    #[test]
+    fn test_openai_url_normalization() {
+        let p_default = OpenAiProvider::new("k".into(), "gpt-4o");
+        assert_eq!(p_default.chat_completions_url(), "https://api.openai.com/v1/chat/completions");
+
+        let p_nv_bare = OpenAiProvider::new("k".into(), "nvidia/nemotron-3.5-lightning-30b-a3b")
+            .with_base_url("https://integrate.api.nvidia.com");
+        assert_eq!(p_nv_bare.chat_completions_url(), "https://integrate.api.nvidia.com/v1/chat/completions");
+
+        let p_nv_v1 = OpenAiProvider::new("k".into(), "nvidia/nemotron-3.5-lightning-30b-a3b")
+            .with_base_url("https://integrate.api.nvidia.com/v1");
+        assert_eq!(p_nv_v1.chat_completions_url(), "https://integrate.api.nvidia.com/v1/chat/completions");
+
+        let p_gem = OpenAiProvider::new("k".into(), "gemini-4-hydrogen")
+            .with_base_url("https://generativelanguage.googleapis.com");
+        assert_eq!(
+            p_gem.chat_completions_url(),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+    }
+
+    #[test]
+    fn test_strip_thinking_blocks() {
+        let (th, clean) = strip_thinking_blocks("<think>\nstep 1\n</think>\n佛山今天多云 18°C。");
+        assert_eq!(th.as_deref(), Some("step 1"));
+        assert_eq!(clean, "佛山今天多云 18°C。");
+
+        // 未闭合 <think> 也不得泄漏给用户
+        let (th2, clean2) = strip_thinking_blocks("前缀<think>被截断的思考");
+        assert_eq!(th2.as_deref(), Some("被截断的思考"));
+        assert_eq!(clean2, "前缀");
+    }
+
+    #[test]
+    fn test_native_gemini_contents_and_response_parsing() {
+        use rustclaw_protocol::{Content, Message, Role, ToolCallSpec};
+        let history = vec![
+            Message { role: Role::System, content: Content::text("你是助手") },
+            Message { role: Role::User, content: Content::text("查 GPT 6.3") },
+            Message::tool_use(
+                vec![ToolCallSpec {
+                    thought_signature: Some("sig-123".into()),
+                    id: "call_1".into(),
+                    name: "search_reach".into(),
+                    arguments: serde_json::json!({"query": "GPT 6.3"}),
+                }],
+                None,
+            ),
+            Message::tool_result("call_1", "search_reach", "{\"found\":true}"),
+        ];
+        let (sys, contents) = build_gemini_contents(&history);
+        assert!(sys.is_some());
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "sig-123");
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "search_reach");
+
+        let api_resp = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "internal thought", "thoughtSignature": "sig-next" },
+                        { "functionCall": { "name": "web_reach", "args": { "url": "https://openai.com" } } }
+                    ]
+                }
+            }]
+        });
+        let (visible, calls) = parse_gemini_response(&api_resp).unwrap();
+        assert!(visible.is_empty(), "internal thought must not leak into visible text");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["name"], "web_reach");
+        assert_eq!(calls[0]["thought_signature"], "sig-next");
+    }
+
+    #[tokio::test]
+    async fn test_provider_client_rate_limit_cooldown_skips_primary_on_next_turn() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(FlakyProvider {
+            calls: primary_calls.clone(),
+            fail_times: 999,
+            retryable: true, // RateLimited (429)
+            tag: "primary".to_string(),
+        });
+        let fallback = Arc::new(FlakyProvider {
+            calls: fallback_calls.clone(),
+            fail_times: 0,
+            retryable: true,
+            tag: "fallback".to_string(),
+        });
+        let client = ProviderClient::with_providers(vec![primary, fallback]).with_max_retries(2);
+        // 第一轮: primary 429 → 秒切 fallback (不做 3 次无效重试)
+        let r1 = client.complete(vec![]).await.unwrap();
+        assert_eq!(r1, "fallback");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        // 第二轮 (30s 冷却窗口内): 直接路由到 fallback,primary 调用数仍为 1
+        let r2 = client.complete(vec![]).await.unwrap();
+        assert_eq!(r2, "fallback");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
     }
 
     // --- G12: OpenAI Responses API ---

@@ -70,31 +70,37 @@ pub struct AgentRuntime {
     approval_hook: Option<ApprovalHook>,        // G1: 工具审批回调 (fail-closed)
 }
 
-const DEFAULT_BASE_SYSTEM_PROMPT: &str = r#"You are RustClaw, an autonomous AI agent.
-You have access to a set of tools to help you complete tasks.
-When you need to use a tool, you should use the native tool calling mechanism if available.
-If you cannot use the native mechanism, you MUST use one of the following formats:
+const DEFAULT_BASE_SYSTEM_PROMPT: &str = r#"你是 RustClaw，一个专业、自主、可靠的个人智能体 (Personal AI Agent)。
 
-1. JSON format:
-```json
-{
-  "name": "tool_name",
-  "arguments": {
-    "param1": "value1"
-  }
+## 核心行动准则
+1. **实时核实优先（严禁凭过时记忆臆测）**：
+   - 凡涉及**产品/模型是否已发布**（如 GPT 新版本、开源项目动态）、**近期新闻与事件**、**实时天气与预报**、**价格/行情/赛程/政策**等任何时效性或不确定事实，**必须先调用工具查询**，严禁仅凭预训练记忆断言“尚未发布”或回答“我无法联网/无法获取实时信息”。
+   - 查天气一律优先调用 `weather_reach`（直接传入城市名，如 `"佛山"`）。
+   - 查新闻、科技动态、资料事实优先调用 `search_reach`；查询国际科技/AI发布动态（如 OpenAI、Google、NVIDIA）时，建议同时包含核心英文关键词（例如 `"OpenAI GPT 6.3 release"`）以获得最权威的一手报道。
+   - 若搜索摘要不足以确认细节，再用 `web_reach` 读取排名前列的权威原文链接。
+2. **工具调用纪律**：
+   - 直接使用原生工具调用 (native tool calling) 机制传参，参数严格符合 JSON Schema。
+   - 不要用完全相同的参数重复调用同一工具；若某次搜索结果为空，请精简或换用中英文关键词重试。
+3. **高质量回答**：
+   - 基于工具返回的真实证据作答，明确给出核心结论、具体时间、关键数据与信息来源。
+   - 若检索了最新权威来源仍未发现官方发布，应如实说明当前检索到的最新版本与动态，区分官方事实与传闻。
+   - 默认使用清晰、自然的中文回答，直击重点，不输出多余套话。"#;
+
+/// 计算东八区 (UTC+8) 当前日期与星期字符串 (按天稳定,不破坏 Prompt Cache 前缀)。
+fn current_beijing_date_line() -> String {
+    use chrono::Datelike;
+    let bj = chrono::Utc::now() + chrono::Duration::hours(8);
+    let weekday = match bj.weekday() {
+        chrono::Weekday::Mon => "星期一",
+        chrono::Weekday::Tue => "星期二",
+        chrono::Weekday::Wed => "星期三",
+        chrono::Weekday::Thu => "星期四",
+        chrono::Weekday::Fri => "星期五",
+        chrono::Weekday::Sat => "星期六",
+        chrono::Weekday::Sun => "星期日",
+    };
+    format!("当前日期: {} (UTC+8 北京时间, {})", bj.format("%Y-%m-%d"), weekday)
 }
-```
-
-2. XML format:
-<invoke name="tool_name">
-{
-  "param1": "value1"
-}
-</invoke>
-
-Always prefer the native tool calling mechanism or the JSON format.
-Only use tools when necessary. If you have enough information, answer the user directly.
-Stay professional and concise."#;
 
 /// Agent 配置
 #[derive(Clone)]
@@ -107,6 +113,8 @@ pub struct AgentConfig {
     pub max_loop_duration_ms: u64,
     /// P1-11: 单条工具结果写入历史的最大字符数
     pub max_tool_result_chars: usize,
+    /// 可选自定义附加系统提示词
+    pub custom_system_prompt: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -118,6 +126,7 @@ impl Default for AgentConfig {
             max_concurrent_per_lane: 10, // 默认每车道10并发
             max_loop_duration_ms: 600_000, // 默认整轮 10 分钟
             max_tool_result_chars: 16_000, // 默认单条工具结果 16k 字符
+            custom_system_prompt: None,
         }
     }
 }
@@ -587,6 +596,12 @@ impl AgentRuntime {
         let deadline = Instant::now() + Duration::from_millis(self.config.max_loop_duration_ms);
         let mut iterations = 0;
         let mut total_tool_calls: u32 = 0;
+        let mut seen_tool_calls: HashMap<String, u32> = HashMap::new();
+        let mut consecutive_duplicate_rounds: u32 = 0;
+        let non_interactive_channel = matches!(
+            envelope.channel.as_str(),
+            "http" | "websocket" | "webhook" | "subagent" | "schedule"
+        ) || session_key.starts_with("badge-");
 
         loop {
             // P1-5: 用户取消 → 返回已完成的部分结果
@@ -660,9 +675,35 @@ impl AgentRuntime {
                 }
             }
 
+            let force_final_synthesis = consecutive_duplicate_rounds >= 2 && max_iterations > 3;
+
+            let tool_schemas: Vec<serde_json::Value> = if force_final_synthesis {
+                Vec::new()
+            } else {
+                self.tool_registry
+                    .available_schemas()
+                    .into_iter()
+                    .filter(|s| policy.is_allowed(&s.name))
+                    // 请求-响应型网关通道无法交互式回复 `/approve`,隐藏需人工审批的工具以免诱导无效挂起
+                    .filter(|s| !(non_interactive_channel && policy.requires_approval(&s.name)))
+                    .map(|s| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": s.name,
+                                "description": s.description,
+                                "parameters": s.parameters,
+                            }
+                        })
+                    })
+                    .collect()
+            };
+
+            let is_badge = session_key.starts_with("badge-chat:") || session_key.starts_with("badge-web:");
+            let effective_system_prompt = self.build_effective_system_prompt(is_badge, !tool_schemas.is_empty());
+
             // 组装本轮发送给 LLM 的消息 (临时,不落盘): [base_system, memory?, ...history]
-            // G2: 稳定的 base system prompt 置于最前,保证可缓存前缀稳定 (Anthropic
-            // 将这些前导 System 消息提升为带 cache_control 的 system 块)。
+            // G2: 稳定的 base system prompt 置于最前,保证可缓存前缀稳定。
             let mut messages = history;
             if let Some(ref memory) = self.memory_manager {
                 let memory_text = memory.get_memory_text();
@@ -675,32 +716,16 @@ impl AgentRuntime {
             }
             messages.insert(0, Message {
                 role: Role::System,
-                content: Content::text(self.base_system_prompt.clone()),
+                content: Content::text(effective_system_prompt),
             });
 
-            let tool_schemas: Vec<serde_json::Value> = self.tool_registry.available_schemas()
-                .into_iter()
-                .filter(|s| policy.is_allowed(&s.name))
-                .map(|s| serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": s.name,
-                        "description": s.description,
-                        "parameters": s.parameters,
-                    }
-                }))
-                .collect();
-
-            if tool_schemas.is_empty() {
+            if tool_schemas.is_empty() && !force_final_synthesis {
                 // 不重放旧会话中的工具调用和结果。历史存储仍保留完整记录。
                 messages.retain(|m| !matches!(m.content, Content::ToolUse { .. } | Content::ToolResult { .. }));
-                if session_key.starts_with("badge-chat:") || session_key.starts_with("badge-web:") {
-                    messages[0].content = Content::text("你是工牌语音助手。用简短自然的中文回答，适合直接朗读。当前没有可用工具，不要声称执行了操作。");
-                }
             }
 
             // P1-5: LLM 调用与取消竞速 (长响应期间用户可中止)
-            let llm_call = self.provider_client.complete_with_tools(messages, tool_schemas);
+            let llm_call = self.provider_client.complete_with_tools(messages.clone(), tool_schemas);
             let llm_result = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => {
@@ -711,7 +736,7 @@ impl AgentRuntime {
                 r = llm_call => r,
             };
 
-            let (response_text, tool_call_results) = match llm_result {
+            let (raw_response_text, tool_call_results) = match llm_result {
                 Ok((text, tool_calls)) => (text, tool_calls),
                 Err(e) => {
                     self.emit_event(AgentEvent::Status { session: session_key.clone(), status: "provider_error".to_string() });
@@ -723,6 +748,13 @@ impl AgentRuntime {
                 }
             };
 
+            // 剥离推理模型 (<think>...</think>) 的内部思考链,既防止泄漏给用户,也避免思考草稿误触发文本工具解析
+            let (thinking_trace, mut response_text) =
+                rustclaw_provider::strip_thinking_blocks(&raw_response_text);
+            if let Some(thought) = thinking_trace {
+                self.emit_event(AgentEvent::Thinking { content: thought });
+            }
+
             let mut tool_calls: Vec<ToolCall> = tool_call_results.iter().map(|tc| {
                 ToolCall {
                     id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -731,11 +763,30 @@ impl AgentRuntime {
                 }
             }).collect();
 
-            if tool_calls.is_empty() {
-                tool_calls = self.parse_tool_calls(&response_text);
+            if tool_calls.is_empty() && !force_final_synthesis {
+                let (parsed_calls, stripped_text) = self.parse_tool_calls_and_strip(&response_text);
+                if !parsed_calls.is_empty() {
+                    tool_calls = parsed_calls;
+                    response_text = stripped_text;
+                }
             }
 
             if tool_calls.is_empty() {
+                // 若模型将全部输出耗在 <think> 中导致可见正文为空,补一次无工具直答收尾
+                if response_text.trim().is_empty() && self.provider_client.is_configured() {
+                    let mut synth_msgs = messages;
+                    synth_msgs.push(Message {
+                        role: Role::System,
+                        content: Content::text("请基于以上上下文与工具查询结果，直接给出清晰完整的最终回答，不要留空。"),
+                    });
+                    if let Ok(fallback_answer) = self.provider_client.complete(synth_msgs).await {
+                        let (_, cleaned) = rustclaw_provider::strip_thinking_blocks(&fallback_answer);
+                        if !cleaned.is_empty() {
+                            response_text = cleaned;
+                        }
+                    }
+                }
+
                 if total_tool_calls >= 5 {
                     self.emit_event(AgentEvent::SkillSuggestion {
                         task_summary: "Complex task completed".to_string(),
@@ -802,13 +853,41 @@ impl AgentRuntime {
                 );
             }
 
+            // 检测完全重复的工具调用: 阻止小参数模型在死循环里用相同参数反复请求外部接口
+            let mut all_duplicates_this_round = true;
+            let mut dup_flags: Vec<bool> = Vec::with_capacity(tool_calls.len());
+            for tc in &tool_calls {
+                let sig = format!("{}:{}", tc.name, tc.arguments);
+                let count = seen_tool_calls.entry(sig).or_insert(0);
+                *count += 1;
+                let is_dup = *count > 1 && max_iterations > 3;
+                if !is_dup {
+                    all_duplicates_this_round = false;
+                }
+                dup_flags.push(is_dup);
+            }
+            if all_duplicates_this_round && max_iterations > 3 {
+                consecutive_duplicate_rounds += 1;
+            } else {
+                consecutive_duplicate_rounds = 0;
+            }
+
             // P2-15: 同一轮的多个工具调用并发执行 (此前串行,只读工具也要排队);
             // 结果按原下标回灌,顺序语义不变。
             // P1-5: 整批执行与取消竞速。
+            let session_ref = session_key.as_str();
+            let policy_ref = &policy;
             let batch = futures_util::future::join_all(
                 tool_calls
                     .iter()
-                    .map(|tc| self.execute_tool(tc, &session_key, &policy)),
+                    .zip(dup_flags.iter().copied())
+                    .map(|(tc, is_dup)| async move {
+                        if is_dup {
+                            Ok("[系统提示: 你在本轮已经用完全相同的参数调用过该工具，请勿重复调用；请综合上方已拿到的工具结果直接回答用户，或换用不同关键词/工具。]".to_string())
+                        } else {
+                            self.execute_tool(tc, session_ref, policy_ref).await
+                        }
+                    }),
             );
             let results = tokio::select! {
                 biased;
@@ -828,7 +907,7 @@ impl AgentRuntime {
             };
 
             let mut pending_image: Option<Message> = None;
-            for (tool_call, result) in tool_calls.iter().zip(results.into_iter()) {
+            for (tool_call, result) in tool_calls.iter().zip(results) {
                 match result {
                     Ok(result) => {
                         tracing::info!(
@@ -991,8 +1070,106 @@ impl AgentRuntime {
         }
     }
 
+    /// 组装当轮有效系统提示词 (含当前北京时间日期、工牌语音风格适配及用户自定义附加提示)。
+    fn build_effective_system_prompt(&self, is_badge: bool, has_tools: bool) -> String {
+        let date_line = current_beijing_date_line();
+        if !has_tools && is_badge {
+            return format!(
+                "{}\n你是工牌语音助手。用简短自然的中文回答，适合直接朗读。当前没有可用工具，不要声称执行了操作。",
+                date_line
+            );
+        }
+        let mut prompt = format!("{}\n\n{}", date_line, self.base_system_prompt);
+        if is_badge {
+            prompt.push_str(
+                "\n\n## 工牌语音场景要求\n当前会话来自智能语音工牌：请依然积极使用可用工具（如 `search_reach`、`weather_reach`、`web_reach`）核实实时天气、新闻与发布动态；但最终回复需简洁自然、口语化、重点先行，适合直接语音朗读，不要输出冗长表格或裸 URL。",
+            );
+        }
+        if let Some(ref extra) = self.config.custom_system_prompt {
+            if !extra.trim().is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(extra.trim());
+            }
+        }
+        prompt
+    }
+
+    #[allow(dead_code)]
     fn parse_tool_calls(&self, response: &str) -> Vec<ToolCall> {
+        self.parse_tool_calls_and_strip(response).0
+    }
+
+    /// 从模型纯文本回复中兜底解析工具调用 (支持 Qwen3/Nemotron `<tool_call>` XML/JSON、`<invoke>`、Markdown JSON 等),
+    /// 并同步将已识别的工具标签从可见文本中剥离,保持会话历史干净。
+    fn parse_tool_calls_and_strip(&self, response: &str) -> (Vec<ToolCall>, String) {
         let mut tool_calls = Vec::new();
+
+        // 0. Qwen3 / Nemotron 3.5 Lightning 原生 `<tool_call>...</tool_call>` 格式
+        if response.contains("<tool_call>") {
+            let fn_re =
+                regex::Regex::new(r"(?s)<function=([A-Za-z0-9_:-]+)>\s*(.*?)\s*(?:</function>|$)")
+                    .ok();
+            let p_re =
+                regex::Regex::new(r"(?s)<parameter=([A-Za-z0-9_:-]+)>\s*(.*?)\s*</parameter>")
+                    .ok();
+            if let Ok(tc_re) = regex::Regex::new(r"(?s)<tool_call>\s*(.*?)\s*(?:</tool_call>|$)") {
+                let mut stripped = response.to_string();
+                for cap in tc_re.captures_iter(response) {
+                    let body = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+                        if let Some(name) = json
+                            .get("name")
+                            .or_else(|| json.get("tool_name"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let raw_args = json
+                                .get("arguments")
+                                .or_else(|| json.get("parameters"))
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            let arguments = match raw_args.as_str() {
+                                Some(s) => serde_json::from_str(s).unwrap_or(raw_args),
+                                None => raw_args,
+                            };
+                            tool_calls.push(ToolCall {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                name: name.to_string(),
+                                arguments,
+                            });
+                        }
+                    } else if let Some(ref fn_re) = fn_re {
+                        if let Some(fn_cap) = fn_re.captures(body) {
+                            let name = fn_cap.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+                            let params_blob = fn_cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                            let mut map = serde_json::Map::new();
+                            if let Some(ref p_re) = p_re {
+                                for p_cap in p_re.captures_iter(params_blob) {
+                                    if let (Some(k), Some(v)) = (p_cap.get(1), p_cap.get(2)) {
+                                        let val_str = v.as_str().trim();
+                                        let parsed_val = serde_json::from_str::<serde_json::Value>(val_str)
+                                            .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
+                                        map.insert(k.as_str().to_string(), parsed_val);
+                                    }
+                                }
+                            }
+                            if !name.is_empty() {
+                                tool_calls.push(ToolCall {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    name,
+                                    arguments: serde_json::Value::Object(map),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(full) = cap.get(0) {
+                        stripped = stripped.replace(full.as_str(), "");
+                    }
+                }
+                if !tool_calls.is_empty() {
+                    return (tool_calls, stripped.trim().to_string());
+                }
+            }
+        }
 
         // 1. Try to parse the entire response as JSON (native tool calls format)
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(response) {
@@ -1009,7 +1186,7 @@ impl AgentRuntime {
                     }
                 }
                 if !tool_calls.is_empty() {
-                    return tool_calls;
+                    return (tool_calls, String::new());
                 }
             }
         }
@@ -1017,30 +1194,35 @@ impl AgentRuntime {
         // 2. Look for JSON in Markdown code blocks: ```json ... ```
         let block_re = regex::Regex::new(r"(?s)```json\s*(.*?)\s*```").ok();
         if let Some(re) = block_re {
+            let mut stripped = response.to_string();
             for cap in re.captures_iter(response) {
                 let content = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(content) {
-                    // Could be a single tool call object or an array of tool calls
+                    let before_len = tool_calls.len();
                     if let Some(name) = json.get("name").or_else(|| json.get("tool_name")).and_then(|v| v.as_str()) {
-                        let args = json.get("arguments").or_else(|| json.get("parameters")).cloned().unwrap_or(serde_json::Value::Null);
-                        tool_calls.push(ToolCall {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            name: name.to_string(),
-                            arguments: args,
-                        });
+                        if self.tool_registry.get(name).is_some() {
+                            let args = json.get("arguments").or_else(|| json.get("parameters")).cloned().unwrap_or(serde_json::Value::Null);
+                            tool_calls.push(ToolCall {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                name: name.to_string(),
+                                arguments: args,
+                            });
+                        }
                     } else if let Some(arr) = json.as_array() {
                         for item in arr {
                             if let Some(name) = item.get("name").or_else(|| item.get("tool_name")).and_then(|v| v.as_str()) {
-                                let args = item.get("arguments").or_else(|| item.get("parameters")).cloned().unwrap_or(serde_json::Value::Null);
-                                tool_calls.push(ToolCall {
-                                    id: uuid::Uuid::new_v4().to_string(),
-                                    name: name.to_string(),
-                                    arguments: args,
-                                });
+                                if self.tool_registry.get(name).is_some() {
+                                    let args = item.get("arguments").or_else(|| item.get("parameters")).cloned().unwrap_or(serde_json::Value::Null);
+                                    tool_calls.push(ToolCall {
+                                        id: uuid::Uuid::new_v4().to_string(),
+                                        name: name.to_string(),
+                                        arguments: args,
+                                    });
+                                }
                             }
                         }
                     } else if let Some(calls) = json.get("tool_calls").and_then(|v| v.as_array()) {
-                         for c in calls {
+                        for c in calls {
                             if let Some(func) = c.get("function") {
                                 if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
                                     tool_calls.push(ToolCall {
@@ -1052,16 +1234,22 @@ impl AgentRuntime {
                             }
                         }
                     }
+                    if tool_calls.len() > before_len {
+                        if let Some(full) = cap.get(0) {
+                            stripped = stripped.replace(full.as_str(), "");
+                        }
+                    }
                 }
             }
             if !tool_calls.is_empty() {
-                return tool_calls;
+                return (tool_calls, stripped.trim().to_string());
             }
         }
 
         // 3. Look for XML format <invoke name="tool_name">JSON_ARGS</invoke>
         let xml_re = regex::Regex::new(r#"(?s)<invoke\s+name=["']([^"']+)["']\s*>(.*?)(?:</invoke>|$)"#).ok();
         if let Some(re) = xml_re {
+            let mut stripped = response.to_string();
             for cap in re.captures_iter(response) {
                 let name = cap.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
                 let args_text = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
@@ -1070,7 +1258,6 @@ impl AgentRuntime {
                     serde_json::Value::Object(Default::default())
                 } else {
                     serde_json::from_str(args_text).unwrap_or_else(|_| {
-                        // If it's not valid JSON, it might be inside a code block or just messy
                         if let Some(start) = args_text.find('{') {
                             if let Some(end) = args_text.rfind('}') {
                                 serde_json::from_str(&args_text[start..=end]).unwrap_or(serde_json::Value::Null)
@@ -1088,9 +1275,12 @@ impl AgentRuntime {
                     name,
                     arguments,
                 });
+                if let Some(full) = cap.get(0) {
+                    stripped = stripped.replace(full.as_str(), "");
+                }
             }
             if !tool_calls.is_empty() {
-                return tool_calls;
+                return (tool_calls, stripped.trim().to_string());
             }
         }
 
@@ -1126,9 +1316,12 @@ impl AgentRuntime {
                     }
                 }
             }
+            if !tool_calls.is_empty() {
+                return (tool_calls, String::new());
+            }
         }
 
-        // 5. Look for simple {"name": "...", "arguments": "..."} or {"name": "...", "parameters": "..."} anywhere in the text
+        // 5. Look for simple {"name": "...", "arguments": ...} — 仅匹配真实已注册工具,避免误伤普通 JSON 示例
         if tool_calls.is_empty() {
             let formats = [
                 (r#""name""#, r#""arguments""#),
@@ -1138,7 +1331,6 @@ impl AgentRuntime {
             for (name_key, arg_key) in formats {
                 if let Some(start) = response.find(name_key) {
                     if response.find(arg_key).is_some() {
-                        // Try to find the surrounding object safely by looking for '{' backwards
                         let mut object_start = start;
                         let bytes = response.as_bytes();
                         while object_start > 0 {
@@ -1175,23 +1367,28 @@ impl AgentRuntime {
                         }
                         
                         if end_pos > 0 {
-                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&part[..end_pos]) {
+                            let matched_slice = &part[..end_pos];
+                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(matched_slice) {
                                 let name = json.get("name").or_else(|| json.get("tool_name"))
                                     .and_then(|v| v.as_str());
                                 let args = json.get("arguments").or_else(|| json.get("parameters")).cloned();
                                 
                                 if let (Some(name), Some(args)) = (name, args) {
-                                    let arguments = if let Some(s) = args.as_str() {
-                                        serde_json::from_str(s).unwrap_or(args)
-                                    } else {
-                                        args
-                                    };
-                                    
-                                    tool_calls.push(ToolCall {
-                                        id: uuid::Uuid::new_v4().to_string(),
-                                        name: name.to_string(),
-                                        arguments,
-                                    });
+                                    if self.tool_registry.get(name).is_some() {
+                                        let arguments = if let Some(s) = args.as_str() {
+                                            serde_json::from_str(s).unwrap_or(args)
+                                        } else {
+                                            args
+                                        };
+                                        
+                                        tool_calls.push(ToolCall {
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            name: name.to_string(),
+                                            arguments,
+                                        });
+                                        let stripped = response.replace(matched_slice, "").trim().to_string();
+                                        return (tool_calls, stripped);
+                                    }
                                 }
                             }
                         }
@@ -1200,7 +1397,7 @@ impl AgentRuntime {
             }
         }
 
-        tool_calls
+        (tool_calls, response.to_string())
     }
 
     async fn execute_tool(
@@ -2308,5 +2505,142 @@ mod tests {
         let denied = session.messages.iter().any(|m| matches!(&m.content,
             Content::ToolResult { output, .. } if output.contains("denied")));
         assert!(denied, "受限 principal 的工具调用应被策略拒绝");
+    }
+
+    #[tokio::test]
+    async fn test_nemotron_think_and_qwen3_xml_tool_call_parsing() {
+        struct XmlThinkProvider(AtomicUsize);
+        #[async_trait::async_trait]
+        impl rustclaw_provider::LlmProvider for XmlThinkProvider {
+            async fn complete(&self, _m: Vec<Message>) -> Result<String, rustclaw_provider::ProviderError> {
+                Ok(String::new())
+            }
+            async fn complete_with_tools(
+                &self,
+                _m: Vec<Message>,
+                _t: Vec<serde_json::Value>,
+            ) -> Result<(String, Vec<serde_json::Value>), rustclaw_provider::ProviderError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // 模拟 Nemotron 3.5 输出 <think> 草稿 + Qwen3 XML <tool_call>
+                    Ok((
+                        r#"<think>先想想 {"name":"fake","arguments":{}}</think>
+<tool_call>
+<function=echo>
+<parameter=city>佛山</parameter>
+</function>
+</tool_call>"#.to_string(),
+                        vec![],
+                    ))
+                } else {
+                    Ok(("<think>拿到了天气数据</think>佛山目前多云，18度。".to_string(), vec![]))
+                }
+            }
+            async fn stream_complete(&self, _m: Vec<Message>) -> rustclaw_provider::TokenStream {
+                Box::pin(futures_util::stream::iter(vec![]))
+            }
+            async fn list_models(&self) -> Result<Vec<String>, rustclaw_provider::ProviderError> {
+                Ok(vec![])
+            }
+        }
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(EchoTool));
+        let rt = AgentRuntime::new(AgentConfig::default())
+            .with_tools(registry)
+            .with_provider(ProviderClient::new(Some(Arc::new(XmlThinkProvider(AtomicUsize::new(0))))));
+
+        let env = Envelope::new("http", "badge-web:test1", Message {
+            role: Role::User,
+            content: Content::text("佛山最近的天气如何"),
+        });
+        let resp = rt.process_with_loop(env).await.expect("loop succeeds");
+        match &resp.message.content {
+            Content::Text(t) => {
+                assert_eq!(t, "佛山目前多云，18度。");
+                assert!(!t.contains("<think>"));
+            }
+            other => panic!("unexpected content: {:?}", other),
+        }
+
+        // 历史中的 ToolUse 必须已剥离原始 <tool_call> 与 <think> 标签,且真正调用的是 echo 而非 <think> 里的 fake
+        let sess = rt.get_session("badge-web:test1").unwrap();
+        match &sess.messages[1].content {
+            Content::ToolUse { tool_calls, text } => {
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].name, "echo");
+                assert_eq!(tool_calls[0].arguments["city"], "佛山");
+                assert!(text.is_none());
+            }
+            other => panic!("expected ToolUse, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_tool_call_guard_prevents_repeated_execution() {
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        struct CountingTool(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl rustclaw_tool::Tool for CountingTool {
+            fn name(&self) -> &str { "count_tool" }
+            fn description(&self) -> &str { "counts calls" }
+            fn schema(&self) -> rustclaw_tool::ToolSchema {
+                rustclaw_tool::ToolSchema {
+                    name: "count_tool".to_string(),
+                    description: "counts calls".to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+            async fn execute(&self, _p: serde_json::Value) -> Result<serde_json::Value, rustclaw_tool::ToolError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(serde_json::json!({"called": n}))
+            }
+        }
+
+        struct DupCaller(AtomicUsize);
+        #[async_trait::async_trait]
+        impl rustclaw_provider::LlmProvider for DupCaller {
+            async fn complete(&self, _m: Vec<Message>) -> Result<String, rustclaw_provider::ProviderError> {
+                Ok("综合回答".to_string())
+            }
+            async fn complete_with_tools(
+                &self,
+                _m: Vec<Message>,
+                tools: Vec<serde_json::Value>,
+            ) -> Result<(String, Vec<serde_json::Value>), rustclaw_provider::ProviderError> {
+                let turn = self.0.fetch_add(1, Ordering::SeqCst);
+                if tools.is_empty() || turn >= 4 {
+                    return Ok(("已收敛给出最终答案".to_string(), vec![]));
+                }
+                Ok((
+                    String::new(),
+                    vec![serde_json::json!({
+                        "id": format!("dup_{}", turn),
+                        "name": "count_tool",
+                        "arguments": {"q": "same"}
+                    })],
+                ))
+            }
+            async fn stream_complete(&self, _m: Vec<Message>) -> rustclaw_provider::TokenStream {
+                Box::pin(futures_util::stream::iter(vec![]))
+            }
+            async fn list_models(&self) -> Result<Vec<String>, rustclaw_provider::ProviderError> {
+                Ok(vec![])
+            }
+        }
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(CountingTool(exec_count.clone())));
+        let rt = AgentRuntime::new(AgentConfig::default())
+            .with_tools(registry)
+            .with_provider(ProviderClient::new(Some(Arc::new(DupCaller(AtomicUsize::new(0))))));
+
+        let env = Envelope::new("http", "sess-dup", Message {
+            role: Role::User,
+            content: Content::text("查一下"),
+        });
+        let resp = rt.process_with_loop(env).await.expect("converges cleanly");
+        assert!(matches!(&resp.message.content, Content::Text(t) if t.contains("最终答案")));
+        // 相同参数的底层工具实际只执行了 1 次,后续重复调用全部被拦截提示并最终强制无工具收敛!
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
     }
 }

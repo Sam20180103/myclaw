@@ -1471,12 +1471,32 @@ Commands::System { subcommand } => {
             println!("Adding provider: {}", name);
             let config_path = get_config_path();
             if let Some(mut config) = load_config_file() {
+                let (default_base_url, default_model) = match name.as_str() {
+                    "nvidia" | "nim" => (
+                        Some("https://integrate.api.nvidia.com/v1".to_string()),
+                        Some("nvidia/nemotron-3.5-lightning-30b-a3b".to_string()),
+                    ),
+                    "google" | "gemini" => (
+                        Some("https://generativelanguage.googleapis.com".to_string()),
+                        Some("gemini-4-hydrogen".to_string()),
+                    ),
+                    "anthropic" => (
+                        Some("https://api.anthropic.com".to_string()),
+                        Some("claude-3-5-sonnet-20241022".to_string()),
+                    ),
+                    "local" => (
+                        Some("http://127.0.0.1:11434/v1".to_string()),
+                        None,
+                    ),
+                    _ => (None, None),
+                };
                 let provider = rustclaw_config::ProviderConfig {
                     name: name.clone(),
                     provider_type: name.clone(),
                     api_key: api_key.clone(),
-                    base_url: None,
-                    default_model: None,
+                    base_url: default_base_url,
+                    default_model,
+                    timeout_ms: None,
                 };
                 config.providers.push(provider);
                 if let Ok(content) = toml::to_string_pretty(&config) {

@@ -203,7 +203,7 @@ fn test_skill_dangerous_pattern_validation() {
     /// 批准后技能必须真的出现在 ToolRegistry 里并能执行;删除后必须消失。
     #[tokio::test]
     async fn test_approved_skill_becomes_callable_tool() {
-        use rustclaw_tool::{Tool, ToolRegistry};
+        use rustclaw_tool::ToolRegistry;
         use std::sync::Arc;
 
         let (config, _temp) = create_test_config();

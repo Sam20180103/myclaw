@@ -167,6 +167,9 @@ pub struct AgentConfig {
     /// P0-3: 压缩触发阈值 (占 context_window_tokens 的比例)
     #[serde(default = "default_compression_threshold")]
     pub compression_threshold: f64,
+    /// 可选自定义系统提示词 (追加到内置 Agent 系统提示词之后)
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 fn default_max_loop_duration_ms() -> u64 {
@@ -244,6 +247,15 @@ pub struct ReachConfig {
     pub boss_cookie: Option<String>,
     #[serde(default)]
     pub exa_api_key: Option<String>,
+    /// Tavily 搜索 API Key (可选,未配时自动回退到内置多源免 Key 搜索)
+    #[serde(default)]
+    pub tavily_api_key: Option<String>,
+    /// Brave Search API Key (可选)
+    #[serde(default)]
+    pub brave_api_key: Option<String>,
+    /// 自建 SearXNG 实例地址 (可选,如 http://127.0.0.1:8888)
+    #[serde(default)]
+    pub searxng_url: Option<String>,
     #[serde(default = "default_xhs_mcp_endpoint")]
     pub xhs_mcp_endpoint: String,
     #[serde(default)]
@@ -323,6 +335,9 @@ impl Default for ReachConfig {
             podcast_mcp_endpoint: default_podcast_mcp_endpoint(),
             boss_cookie: None,
             exa_api_key: None,
+            tavily_api_key: None,
+            brave_api_key: None,
+            searxng_url: None,
             xhs_mcp_endpoint: default_xhs_mcp_endpoint(),
             xhs_cookie: None,
             image_gen_base_url: None,
@@ -337,10 +352,12 @@ impl Default for ReachConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub name: String,                  // 提供商名称
-    pub provider_type: String,         // 提供商类型 (openai/anthropic/nvidia)
+    pub provider_type: String,         // 提供商类型 (gemini/google/nvidia/openai/anthropic/openai-responses)
     pub api_key: Option<String>,       // API 密钥
     pub base_url: Option<String>,      // 自定义 API 地址
     pub default_model: Option<String>, // 默认模型
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,       // 单次 LLM 请求超时 (毫秒, 默认 90000)
 }
 
 impl Default for Config {
@@ -366,6 +383,7 @@ impl Default for Config {
                 max_tool_result_chars: default_max_tool_result_chars(),
                 context_window_tokens: default_context_window_tokens(),
                 compression_threshold: default_compression_threshold(),
+                system_prompt: None,
             },
             tools: ToolConfig {
                 enabled_tools: vec![
@@ -373,6 +391,8 @@ impl Default for Config {
                     "file_write".to_string(),
                     "shell_exec".to_string(),
                     "search_reach".to_string(),
+                    "weather_reach".to_string(),
+                    "web_reach".to_string(),
                 ],
                 disabled_tools: vec![],
                 require_approval: vec!["shell_exec".to_string()],
@@ -388,6 +408,7 @@ impl Default for Config {
                 api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
                 base_url: Some("https://api.anthropic.com".to_string()),
                 default_model: Some("claude-3-5-sonnet-20241022".to_string()),
+                timeout_ms: None,
             }],
             channels: ChannelsConfig {
                 feishu: None,
@@ -464,6 +485,9 @@ impl Config {
         resolve_secret_opt(&mut self.gateway.auth.api_key);
         resolve_secret_opt(&mut self.tools.reach.boss_cookie);
         resolve_secret_opt(&mut self.tools.reach.exa_api_key);
+        resolve_secret_opt(&mut self.tools.reach.tavily_api_key);
+        resolve_secret_opt(&mut self.tools.reach.brave_api_key);
+        resolve_secret_opt(&mut self.tools.reach.searxng_url);
         resolve_secret_opt(&mut self.tools.reach.xhs_cookie);
         resolve_secret_opt(&mut self.tools.reach.image_gen_api_key);
         if let Some(feishu) = self.channels.feishu.as_mut() {

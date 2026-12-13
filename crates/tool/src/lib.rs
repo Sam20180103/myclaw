@@ -369,6 +369,11 @@ impl Tool for OpenCodeTool {
         "Generate code using OpenCode AI. Use this when you need to create new code files, functions, or scripts based on user requirements."
     }
 
+    fn is_available(&self) -> bool {
+        std::path::Path::new(&self.opencode_path).is_file()
+            || crate::reach::binary_in_path(&self.opencode_path)
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "opencode_generate".to_string(),
