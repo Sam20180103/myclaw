@@ -25,6 +25,7 @@ reqwest = { workspace = true }
 futures = "0.3"
 async-stream = "0.3"
 futures-util = "0.3"
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 rustclaw-protocol = { path = "../protocol" }
 rustclaw-tool = { path = "../tool" }
 rustclaw-config = { path = "../config" }
