@@ -226,7 +226,7 @@ fn openai_message(m: &Message) -> OpenAiMessage {
                 tool_calls
                     .iter()
                     .map(|tc| {
-                        serde_json::json!({
+                        let mut call = serde_json::json!({
                             "id": tc.id,
                             "type": "function",
                             "function": {
@@ -234,7 +234,11 @@ fn openai_message(m: &Message) -> OpenAiMessage {
                                 // OpenAI 要求 arguments 为 JSON 字符串
                                 "arguments": tc.arguments.to_string(),
                             }
-                        })
+                        });
+                        if let Some(signature) = &tc.thought_signature {
+                            call["extra_content"] = serde_json::json!({"google":{"thought_signature":signature}});
+                        }
+                        call
                     })
                     .collect(),
             ),
@@ -297,6 +301,8 @@ struct OpenAiMessageResponse {
 
 #[derive(serde::Deserialize)]
 struct OpenAiToolCall {
+    #[serde(default)]
+    extra_content: serde_json::Value,
     id: String,
     #[serde(rename = "type")]
     #[allow(dead_code)]
@@ -503,11 +509,15 @@ fn extract_tool_calls(response: &OpenAiResponse) -> Vec<serde_json::Value> {
         if let Some(ref tcs) = choice.message.tool_calls {
             for tc in tcs {
                 let args: serde_json::Value = serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
-                result.push(serde_json::json!({
+                let mut call = serde_json::json!({
                     "id": tc.id,
                     "name": tc.function.name,
                     "arguments": args
-                }));
+                });
+                if let Some(signature) = tc.extra_content.pointer("/google/thought_signature").and_then(|v| v.as_str()) {
+                    call["thought_signature"] = signature.into();
+                }
+                result.push(call);
             }
         }
     }
@@ -543,6 +553,9 @@ impl LlmProvider for OpenAiProvider {
             .await
             .map_err(|e| ProviderError::ApiError(e.to_string()))?;
 
+        if response.status().as_u16() == 429 {
+            return Err(ProviderError::RateLimited);
+        }
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -579,7 +592,7 @@ impl LlmProvider for OpenAiProvider {
             max_tokens: Some(4096),
             temperature: Some(0.7),
             stream: false,
-            tools: Some(tools),
+            tools: (!tools.is_empty()).then_some(tools),
         };
 
         let base = self.base_url.trim_end_matches('/');
@@ -594,6 +607,9 @@ impl LlmProvider for OpenAiProvider {
             .await
             .map_err(|e| ProviderError::ApiError(e.to_string()))?;
 
+        if response.status().as_u16() == 429 {
+            return Err(ProviderError::RateLimited);
+        }
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -1714,6 +1730,21 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1); // AuthError 不重试
     }
 
+    #[test]
+    fn gemini_signature_round_trip() {
+        let response: OpenAiResponse = serde_json::from_value(serde_json::json!({
+            "choices":[{"message":{"tool_calls":[{"id":"a","type":"function",
+                "function":{"name":"echo","arguments":"{}"},
+                "extra_content":{"google":{"thought_signature":"test-sig"}}}]}}]
+        })).unwrap();
+        let calls = extract_tool_calls(&response);
+        let spec = serde_json::from_value(calls[0].clone()).unwrap();
+        let message = openai_message(&Message::tool_use(vec![spec], None));
+        let calls = message.tool_calls.unwrap();
+        assert_eq!(calls[0]["extra_content"]["google"]["thought_signature"], "test-sig");
+        assert_eq!(calls[0]["function"]["arguments"], "{}");
+    }
+
     // --- G12: OpenAI Responses API ---
 
     #[test]
@@ -1725,7 +1756,7 @@ mod tests {
             Message {
                 role: Role::Assistant,
                 content: Content::tool_use(
-                    vec![ToolCallSpec { id: "c1".into(), name: "echo".into(), arguments: serde_json::json!({"x":1}) }],
+                    vec![ToolCallSpec { thought_signature: None, id: "c1".into(), name: "echo".into(), arguments: serde_json::json!({"x":1}) }],
                     Some("checking".into()),
                 ),
             },

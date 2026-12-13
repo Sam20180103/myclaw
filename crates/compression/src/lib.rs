@@ -528,6 +528,7 @@ mod tests {
         vec![
             Message::tool_use(
                 vec![rustclaw_protocol::ToolCallSpec {
+                    thought_signature: None,
                     id: id.to_string(),
                     name: "file_read".to_string(),
                     arguments: serde_json::json!({ "path": "/tmp/x" }),
@@ -617,6 +618,7 @@ mod tests {
         let msgs = vec![
             Message::tool_use(
                 vec![rustclaw_protocol::ToolCallSpec {
+                    thought_signature: None,
                     id: "c1".to_string(),
                     name: "shell_exec".to_string(),
                     arguments: serde_json::json!({}),
