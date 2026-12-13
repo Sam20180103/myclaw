@@ -1,21 +1,27 @@
-//! 内置高阶工具: 把 MemoryManager / SkillManager 暴露为 Agent 可调用的 Tool。
+//! 内置高阶工具: 把 MemoryManager / SkillManager / SQLiteSessionStore / Plan / SubAgent 暴露为 Agent 可调用的 Tool。
 //!
-//! 这些工具让 Agent 具备「自我进化」能力:
-//! - `memory`: 主动增删改自身的持久记忆 (MEMORY.md)
+//! 这些工具构成 Agent 的高阶认知与自进化闭环:
+//! - `memory`: 主动增删改查自身的持久记忆 (MEMORY.md, 支持关键词检索)
+//! - `session_search`: 基于 SQLite FTS5 + BM25 的跨会话历史对话长时记忆检索
+//! - `plan_manage`: 复杂多步任务的结构化步骤规划与进度追踪 (自动注入推理上下文)
 //! - `skill_manage`: 创建/查询/修改/删除动态 Skill (创建走审批流程)
+//! - `spawn_subagent`: 派生受限预算的子 Agent (支持 `research` 只读上下文隔离模式与 `tasks` 并发扇出)
 //!
-//! 放在 agent crate 是因为 agent 同时依赖 tool / memory / skill 三者,
+//! 放在 agent crate 是因为 agent 同时依赖 tool / memory / skill / storage 四者,
 //! 避免在底层 crate 之间引入额外依赖。
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dashmap::DashMap;
 use rustclaw_memory::MemoryProvider;
 use rustclaw_skill::{SkillLanguage, SkillManager};
+use rustclaw_storage::SQLiteSessionStore;
 use rustclaw_tool::{Tool, ToolError, ToolSchema};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// 记忆管理工具 — Agent 自主管理持久记忆。
+/// 记忆管理工具 — Agent 自主管理与检索持久记忆。
 /// G6: 依赖 MemoryProvider 抽象,与具体记忆后端解耦。
 pub struct MemoryTool {
     memory: Arc<dyn MemoryProvider>,
@@ -34,24 +40,28 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Manage your own long-term memory: add/replace/remove/list persistent notes about the user and ongoing work"
+        "Manage and search your own long-term memory: add/replace/remove/list/search persistent notes about the user and ongoing work"
     }
 
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "memory".to_string(),
-            description: "Manage long-term memory. Use 'add' to remember a new fact, 'replace' to update an existing one, 'remove' to forget, 'list' to review.".to_string(),
+            description: "Manage long-term memory. Use 'add' to remember a new fact, 'search' to query relevant notes by keywords, 'replace' to update an existing one, 'remove' to forget, 'list' to review all.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["add", "replace", "remove", "list"],
+                        "enum": ["add", "replace", "remove", "list", "search"],
                         "description": "Operation to perform"
                     },
                     "content": {
                         "type": "string",
                         "description": "For 'add': the fact to remember"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "For 'search': keywords to look up in persistent memory"
                     },
                     "old_text": {
                         "type": "string",
@@ -64,6 +74,10 @@ impl Tool for MemoryTool {
                     "text": {
                         "type": "string",
                         "description": "For 'remove': substring identifying the memory to delete"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "For 'search': maximum entries to return (default 8)"
                     }
                 },
                 "required": ["action"]
@@ -113,6 +127,270 @@ impl Tool for MemoryTool {
                     self.memory.get_entries().into_iter().map(|e| e.content).collect();
                 let (used, limit) = self.memory.memory_usage();
                 Ok(json!({ "entries": entries, "chars_used": used, "chars_limit": limit }))
+            }
+            "search" => {
+                let query = params
+                    .get("query")
+                    .or_else(|| params.get("text"))
+                    .or_else(|| params.get("content"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ToolError::InvalidParams("'search' requires 'query'".to_string()))?;
+                let limit = params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(8)
+                    .clamp(1, 25) as usize;
+                let hits: Vec<String> = self
+                    .memory
+                    .search_entries(query, limit)
+                    .into_iter()
+                    .map(|e| e.content)
+                    .collect();
+                Ok(json!({
+                    "query": query,
+                    "count": hits.len(),
+                    "matches": hits,
+                }))
+            }
+            other => Err(ToolError::InvalidParams(format!("Unknown action: {}", other))),
+        }
+    }
+}
+
+/// 跨会话 FTS5 全文记忆检索工具名 (agent 内核注入 `_current_session_key` 时比对用)。
+pub const SESSION_SEARCH_TOOL_NAME: &str = "session_search";
+
+/// 跨会话历史检索工具 — 基于 SQLite FTS5 + BM25 检索过往所有历史会话中的关键事实、决策与上下文。
+pub struct SessionSearchTool {
+    store: Arc<SQLiteSessionStore>,
+}
+
+impl SessionSearchTool {
+    pub fn new(store: Arc<SQLiteSessionStore>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionSearchTool {
+    fn name(&self) -> &str {
+        SESSION_SEARCH_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Search past conversation history across all previous sessions using full-text search (SQLite FTS5 + BM25). Use this when the user refers to prior discussions, preferences, projects, IPs, or past decisions not in current messages."
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: SESSION_SEARCH_TOOL_NAME.to_string(),
+            description: "Full-text search across historical sessions (supports Chinese and English keywords)".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords or phrase to search in past conversations (e.g. '顺德 服务器 IP' or 'Tailscale config')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum matching sessions to return (default 5, max 15)"
+                    }
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    async fn execute(&self, params: Value) -> Result<Value, ToolError> {
+        let query = params
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidParams("'query' is required".to_string()))?;
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5)
+            .clamp(1, 15) as usize;
+        let current_session = params.get("_current_session_key").and_then(|v| v.as_str());
+        let hits = self.store.search_fts(query, current_session, limit);
+        Ok(json!({
+            "success": true,
+            "query": query,
+            "count": hits.len(),
+            "results": hits,
+        }))
+    }
+}
+
+/// 结构化任务规划工具名 (agent 内核注入 `_current_session_key` 时比对用)。
+pub const PLAN_MANAGE_TOOL_NAME: &str = "plan_manage";
+
+/// 单个任务步骤状态
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: String,
+}
+
+/// 将活跃任务步骤渲染为注入系统上下文的紧凑清单 (当所有步骤均完成/跳过或无步骤时返回 `None`)。
+pub fn format_active_plan(steps: &[PlanStep]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let has_active = steps
+        .iter()
+        .any(|s| !matches!(s.status.as_str(), "done" | "skipped"));
+    if !has_active {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(steps.len() + 2);
+    lines.push("[当前任务执行计划]".to_string());
+    for (idx, step) in steps.iter().enumerate() {
+        let marker = match step.status.as_str() {
+            "done" => "[x]",
+            "in_progress" => "[~]",
+            "failed" => "[!]",
+            "skipped" => "[-]",
+            _ => "[ ]",
+        };
+        lines.push(format!("{}. {} {} ({})", idx + 1, marker, step.title, step.status));
+    }
+    Some(lines.join("\n"))
+}
+
+/// 任务步骤规划工具 — 让中轻量模型在多步复杂任务中显式维护状态机,避免中途遗忘目标或原地打转。
+pub struct PlanManageTool {
+    plans: Arc<DashMap<String, Vec<PlanStep>>>,
+}
+
+impl PlanManageTool {
+    pub fn new(plans: Arc<DashMap<String, Vec<PlanStep>>>) -> Self {
+        Self { plans }
+    }
+}
+
+#[async_trait]
+impl Tool for PlanManageTool {
+    fn name(&self) -> &str {
+        PLAN_MANAGE_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Create, update, inspect, or clear a structured step-by-step execution checklist for complex multi-step tasks (3+ steps). Keeps your execution focused across tool turns."
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: PLAN_MANAGE_TOOL_NAME.to_string(),
+            description: "Manage a structured step checklist for the current task ('update', 'get', or 'clear')".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["update", "get", "clear"],
+                        "description": "Operation: 'update' replaces the step list, 'get' reads current steps, 'clear' removes the plan (default: 'update')"
+                    },
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered list of 2-10 task steps for 'update'",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string", "description": "Concise imperative step title" },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                                    "description": "Current status of this step"
+                                }
+                            },
+                            "required": ["title", "status"]
+                        }
+                    }
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, params: Value) -> Result<Value, ToolError> {
+        let session_key = params
+            .get("_current_session_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_string();
+        let action = params
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("update");
+
+        match action {
+            "update" => {
+                let raw_steps = params
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| ToolError::InvalidParams("'update' requires 'steps' array".to_string()))?;
+                if raw_steps.len() > 12 {
+                    return Err(ToolError::InvalidParams(
+                        "Plan cannot exceed 12 steps; group small tasks together".to_string(),
+                    ));
+                }
+                let mut parsed = Vec::with_capacity(raw_steps.len());
+                for item in raw_steps {
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| ToolError::InvalidParams("Each step requires a non-empty 'title'".to_string()))?;
+                    let status = item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending");
+                    if !matches!(status, "pending" | "in_progress" | "done" | "failed" | "skipped") {
+                        return Err(ToolError::InvalidParams(format!(
+                            "Invalid step status '{}'; expected pending|in_progress|done|failed|skipped",
+                            status
+                        )));
+                    }
+                    parsed.push(PlanStep {
+                        title: title.to_string(),
+                        status: status.to_string(),
+                    });
+                }
+                if parsed.is_empty() {
+                    self.plans.remove(&session_key);
+                } else {
+                    self.plans.insert(session_key, parsed.clone());
+                }
+                let done_count = parsed.iter().filter(|s| s.status == "done").count();
+                Ok(json!({
+                    "success": true,
+                    "action": "update",
+                    "total_steps": parsed.len(),
+                    "done_steps": done_count,
+                    "steps": parsed,
+                }))
+            }
+            "get" => {
+                let steps = self
+                    .plans
+                    .get(&session_key)
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                Ok(json!({
+                    "success": true,
+                    "action": "get",
+                    "steps": steps,
+                }))
+            }
+            "clear" => {
+                self.plans.remove(&session_key);
+                Ok(json!({ "success": true, "action": "clear" }))
             }
             other => Err(ToolError::InvalidParams(format!("Unknown action: {}", other))),
         }
@@ -266,26 +544,90 @@ impl Tool for SkillManageTool {
 /// G10: spawn_subagent 工具名 (agent 内核注入 `_parent_session_key` 时比对用)。
 pub const SUBAGENT_TOOL_NAME: &str = "spawn_subagent";
 
-/// G10: 子 Agent 派生工具 — 把独立子任务交给受限预算的子会话执行。
+/// 子 Agent 运行模式:
+/// - `Research` (默认): 只读工具策略 + 独立上下文调研提示词,防止大段原始网页/代码噪音污染父会话上下文
+/// - `General`: 沿用父会话工具策略执行通用独立子任务
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubAgentMode {
+    Research,
+    General,
+}
+
+impl SubAgentMode {
+    pub fn from_param(s: Option<&str>) -> Result<Self, ToolError> {
+        match s.unwrap_or("research") {
+            "research" => Ok(Self::Research),
+            "general" => Ok(Self::General),
+            other => Err(ToolError::InvalidParams(format!(
+                "Invalid sub-agent mode '{}'; expected 'research' or 'general'",
+                other
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Research => "research",
+            Self::General => "general",
+        }
+    }
+}
+
+/// G10: 子 Agent 派生工具 — 把独立调研或可并行拆分的子任务交给受限预算的子会话执行。
 ///
 /// - 持 `Weak<AgentRuntime>` 防循环引用 (runtime 拥有注册表,注册表拥有工具)。
-/// - 并发上限 (含嵌套派生) 由 `active` 计数约束,防递归爆炸。
-/// - 子会话 `sub:<uuid>`,谱系指回父会话;工具结果为子 Agent 最终文本。
+/// - 并发上限 (含嵌套派生与批量扇出) 由 `active` 计数 + RAII 守卫约束,防递归爆炸与计数泄漏。
+/// - 默认 `mode = "research"` 自动隔离在只读工具沙箱中运行,仅向父会话回传高信噪比结论。
 pub struct SubAgentTool {
     runtime: std::sync::Weak<crate::AgentRuntime>,
     active: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// 同时在跑的子 Agent 上限 (含嵌套)。
+/// 同时在跑的子 Agent 上限 (含嵌套与并发扇出)。
 const MAX_ACTIVE_SUBAGENTS: usize = 4;
 /// 单个子 Agent 迭代预算上限。
 const MAX_SUBAGENT_BUDGET: u32 = 10;
+
+struct SubAgentSlotGuard {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    slots: usize,
+}
+
+impl Drop for SubAgentSlotGuard {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.slots, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 impl SubAgentTool {
     pub fn new(runtime: std::sync::Weak<crate::AgentRuntime>) -> Self {
         Self {
             runtime,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn try_acquire_slots(&self, count: usize) -> Result<SubAgentSlotGuard, ToolError> {
+        use std::sync::atomic::Ordering;
+        loop {
+            let current = self.active.load(Ordering::SeqCst);
+            if current + count > MAX_ACTIVE_SUBAGENTS {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "too many active sub-agents (requested {}, active {}, max {})",
+                    count, current, MAX_ACTIVE_SUBAGENTS
+                )));
+            }
+            if self
+                .active
+                .compare_exchange(current, current + count, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Ok(SubAgentSlotGuard {
+                    counter: self.active.clone(),
+                    slots: count,
+                });
+            }
         }
     }
 }
@@ -297,38 +639,66 @@ impl Tool for SubAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Delegate an independent subtask to a budget-limited sub-agent. It runs its own tool loop in a child session and returns its final answer."
+        "Delegate one or multiple independent subtasks (e.g., deep multi-source web research or large codebase exploration) to isolated, budget-limited sub-agents. Defaults to 'research' mode (read-only tools, keeps noisy raw outputs out of your main context) and supports parallel fan-out via 'tasks'."
     }
 
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: SUBAGENT_TOOL_NAME.to_string(),
-            description: "Spawn a sub-agent for an independent subtask (own session, limited iterations). Use for parallelizable or exploratory work; give a complete, self-contained task description.".to_string(),
+            description: "Spawn one ('task') or parallel ('tasks', up to 4) isolated sub-agents. Use mode='research' (default, read-only) for web/code investigation or mode='general' for general subtasks.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "task": {
                         "type": "string",
-                        "description": "Complete, self-contained task description for the sub-agent"
+                        "description": "Single self-contained task description for one sub-agent"
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of 1-4 independent subtasks to execute concurrently in parallel"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["research", "general"],
+                        "description": "Sub-agent isolation mode: 'research' (default, read-only search/inspection tools) or 'general'"
                     },
                     "max_iterations": {
                         "type": "integer",
-                        "description": "Iteration budget (default 5, max 10)"
+                        "description": "Iteration budget per sub-agent (default 5, max 10)"
                     }
-                },
-                "required": ["task"]
+                }
             }),
         }
     }
 
     async fn execute(&self, params: Value) -> Result<Value, ToolError> {
-        use std::sync::atomic::Ordering;
-
-        let task = params
+        let single_task = params
             .get("task")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ToolError::InvalidParams("'task' is required".to_string()))?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let batch_tasks: Option<Vec<String>> = params
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+
+        if single_task.is_none() && batch_tasks.is_none() {
+            return Err(ToolError::InvalidParams(
+                "Either 'task' (non-empty string) or 'tasks' (non-empty array of strings) is required".to_string(),
+            ));
+        }
+
+        let mode = SubAgentMode::from_param(params.get("mode").and_then(|v| v.as_str()))?;
         let budget = params
             .get("max_iterations")
             .and_then(|v| v.as_u64())
@@ -347,22 +717,59 @@ impl Tool for SubAgentTool {
             .upgrade()
             .ok_or_else(|| ToolError::ExecutionFailed("agent runtime dropped".to_string()))?;
 
-        // 并发/嵌套上限 (fetch_add 后检查,失败即回退)
-        let prev = self.active.fetch_add(1, Ordering::SeqCst);
-        if prev >= MAX_ACTIVE_SUBAGENTS {
-            self.active.fetch_sub(1, Ordering::SeqCst);
-            return Err(ToolError::ExecutionFailed(format!(
-                "too many active sub-agents (max {})",
-                MAX_ACTIVE_SUBAGENTS
-            )));
+        if let Some(tasks) = batch_tasks {
+            if tasks.len() > MAX_ACTIVE_SUBAGENTS {
+                return Err(ToolError::InvalidParams(format!(
+                    "'tasks' cannot exceed {} parallel sub-agents per call",
+                    MAX_ACTIVE_SUBAGENTS
+                )));
+            }
+            let _guard = self.try_acquire_slots(tasks.len())?;
+            let futs = tasks.iter().map(|t| {
+                let rt = runtime.clone();
+                let parent_ref = parent.clone();
+                let task_str = t.clone();
+                async move {
+                    let res = rt
+                        .process_subtask_with_mode(&task_str, &parent_ref, budget, mode)
+                        .await;
+                    (task_str, res)
+                }
+            });
+            let joined = futures_util::future::join_all(futs).await;
+            let mut items = Vec::with_capacity(joined.len());
+            for (t, res) in joined {
+                match res {
+                    Ok((child_key, text)) => items.push(json!({
+                        "task": t,
+                        "success": true,
+                        "session_key": child_key,
+                        "result": text,
+                    })),
+                    Err(e) => items.push(json!({
+                        "task": t,
+                        "success": false,
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            return Ok(json!({
+                "success": true,
+                "mode": mode.as_str(),
+                "count": items.len(),
+                "results": items,
+            }));
         }
 
-        let result = runtime.process_subtask(task, &parent, budget).await;
-        self.active.fetch_sub(1, Ordering::SeqCst);
-
-        match result {
+        let task = single_task.unwrap_or_default();
+        let _guard = self.try_acquire_slots(1)?;
+        match runtime
+            .process_subtask_with_mode(&task, &parent, budget, mode)
+            .await
+        {
             Ok((child_key, text)) => Ok(json!({
                 "success": true,
+                "mode": mode.as_str(),
                 "session_key": child_key,
                 "result": text,
             })),

@@ -1,9 +1,142 @@
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension};
-use rustclaw_protocol::Message;
+use rustclaw_protocol::{Content, Message, Role};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+
+/// 跨会话 FTS5 全文检索命中结果 (含 BM25 相关性得分与上下文片段)
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub session_key: String,
+    pub channel: String,
+    pub updated_at: i64,
+    pub score: f64,
+    pub snippets: Vec<String>,
+}
+
+/// 将任意中英文文本转为适合 SQLite FTS5 `unicode61` 倒排索引的文档字符串:
+/// 英文/数字词原样保留;每个汉字两侧插入空格,使 FTS5 短语查询 `"佛 山"` 能在 O(log N) 倒排索引中实现精确中文子串匹配与 BM25 多词排序!
+fn tokenize_for_fts5_doc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 2);
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            out.push(' ');
+            out.push(ch);
+            out.push(' ');
+        } else if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+/// 从会话消息列表提取用于 FTS5 索引的纯文本 (聚焦用户与助手的真实对话内容及简短工具结论,过滤大段原始 JSON 噪音)。
+fn extract_session_searchable_lines(messages: &[Message]) -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    for m in messages {
+        let role_tag = match m.role {
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+            Role::Tool => "Tool",
+            Role::System => continue,
+        };
+        let raw = match &m.content {
+            Content::Text(t) => t.trim().to_string(),
+            Content::Structured { text, .. } => text.clone().unwrap_or_default().trim().to_string(),
+            Content::ToolUse { text: Some(t), .. } if !t.trim().is_empty() => t.trim().to_string(),
+            Content::ToolResult { name, output, .. } => {
+                // 工具输出仅索引前 400 字符关键结论,防止网页全文污染历史对话记忆检索
+                let brief: String = output.chars().take(400).collect();
+                format!("[{}] {}", name, brief.trim())
+            }
+            _ => String::new(),
+        };
+        if !raw.is_empty() {
+            lines.push((role_tag.to_string(), raw));
+        }
+    }
+    lines
+}
+
+fn build_fts_doc_from_messages(messages: &[Message]) -> String {
+    let joined = extract_session_searchable_lines(messages)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    tokenize_for_fts5_doc(&joined)
+}
+
+/// 将自然语言查询编译为安全的 SQLite FTS5 `MATCH` 表达式:
+/// - 英文/数字词编译为前缀查询 `"gpt"*`
+/// - 连续中文片段编译为精确相邻短语查询 `"佛 山"`
+/// 多词之间以 `OR` 组合并交由 FTS5 `bm25()` 将同时命中多词的会话排在最前!
+pub fn build_fts5_match_query(raw_query: &str) -> Option<(String, Vec<String>)> {
+    let mut fts_clauses: Vec<String> = Vec::new();
+    let mut raw_terms: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, clauses: &mut Vec<String>, terms: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let clean = buf.replace('"', "");
+            if !clean.is_empty() {
+                clauses.push(format!("\"{}\"*", clean));
+                terms.push(clean.to_lowercase());
+            }
+            buf.clear();
+        }
+    };
+    let flush_cjk = |buf: &mut Vec<char>, clauses: &mut Vec<String>, terms: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let phrase = buf
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let raw_term: String = buf.iter().collect();
+            clauses.push(format!("\"{}\"", phrase));
+            terms.push(raw_term);
+            buf.clear();
+        }
+    };
+
+    for ch in raw_query.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            flush_cjk(&mut cjk_buf, &mut fts_clauses, &mut raw_terms);
+            ascii_buf.push(ch);
+        } else if is_cjk_char(ch) {
+            flush_ascii(&mut ascii_buf, &mut fts_clauses, &mut raw_terms);
+            cjk_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut fts_clauses, &mut raw_terms);
+            flush_cjk(&mut cjk_buf, &mut fts_clauses, &mut raw_terms);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut fts_clauses, &mut raw_terms);
+    flush_cjk(&mut cjk_buf, &mut fts_clauses, &mut raw_terms);
+
+    if fts_clauses.is_empty() {
+        None
+    } else {
+        Some((fts_clauses.join(" OR "), raw_terms))
+    }
+}
 
 /// 内存会话存储 — 基于 HashMap 的临时会话存储 (重启丢失)
 pub struct SessionStore {
@@ -93,11 +226,65 @@ impl SQLiteSessionStore {
                  event_id TEXT PRIMARY KEY,
                  seen_at INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_events_seen ON processed_events(seen_at);",
+             CREATE INDEX IF NOT EXISTS idx_events_seen ON processed_events(seen_at);
+             CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+                 session_key UNINDEXED,
+                 channel UNINDEXED,
+                 fts_text,
+                 tokenize = 'unicode61'
+             );",
         )?;
-        Ok(Self {
+        let store = Self {
             conn: Arc::new(Mutex::new(conn)),
-        })
+        };
+        store.backfill_fts_if_needed();
+        Ok(store)
+    }
+
+    /// 启动时自动将旧库中尚未进入 `sessions_fts` 的历史会话补齐索引 (幂等)。
+    fn backfill_fts_if_needed(&self) {
+        let conn = self.conn.lock();
+        let missing: Vec<(String, String, String)> = {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT s.key, s.channel, s.messages
+                 FROM sessions s
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM sessions_fts f WHERE f.session_key = s.key
+                 )",
+            ) else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) else {
+                return;
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        for (key, channel, messages_str) in missing {
+            let messages: Vec<Message> = serde_json::from_str(&messages_str).unwrap_or_default();
+            let fts_doc = build_fts_doc_from_messages(&messages);
+            let _ = conn.execute(
+                "INSERT INTO sessions_fts (session_key, channel, fts_text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![key, channel, fts_doc],
+            );
+        }
+    }
+
+    fn sync_fts_locked(conn: &Connection, key: &str, channel: &str, messages: &[Message]) {
+        let _ = conn.execute("DELETE FROM sessions_fts WHERE session_key = ?1", [key]);
+        let fts_doc = build_fts_doc_from_messages(messages);
+        if !fts_doc.trim().is_empty() {
+            let _ = conn.execute(
+                "INSERT INTO sessions_fts (session_key, channel, fts_text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![key, channel, fts_doc],
+            );
+        }
     }
 
     /// 获取会话 — 从 SQLite 查询并反序列化消息
@@ -141,20 +328,25 @@ impl SQLiteSessionStore {
                 session.updated_at,
             ],
         )?;
+        Self::sync_fts_locked(&conn, &session.key, &session.channel, &session.messages);
         Ok(())
     }
 
     pub fn add_message(&self, key: &str, message: &Message) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
-        let messages_str: Option<String> = conn
+        let existing: Option<(String, String)> = conn
             .query_row(
-                "SELECT messages FROM sessions WHERE key = ?",
+                "SELECT channel, messages FROM sessions WHERE key = ?",
                 [key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .ok()
             .flatten();
+        let (channel, messages_str) = match existing {
+            Some((ch, m)) => (ch, Some(m)),
+            None => ("unknown".to_string(), None),
+        };
         let mut messages: Vec<Message> = messages_str
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -166,11 +358,13 @@ impl SQLiteSessionStore {
             "UPDATE sessions SET messages = ?, updated_at = ? WHERE key = ?",
             rusqlite::params![messages_json, now, key],
         )?;
+        Self::sync_fts_locked(&conn, key, &channel, &messages);
         Ok(())
     }
 
     pub fn remove(&self, key: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        let _ = conn.execute("DELETE FROM sessions_fts WHERE session_key = ?", [key]);
         conn.execute("DELETE FROM sessions WHERE key = ?", [key])?;
         Ok(())
     }
@@ -216,6 +410,12 @@ impl SQLiteSessionStore {
             "DELETE FROM sessions WHERE updated_at < ?",
             [cutoff.to_string()],
         )?;
+        if deleted > 0 {
+            let _ = conn.execute(
+                "DELETE FROM sessions_fts WHERE session_key NOT IN (SELECT key FROM sessions)",
+                [],
+            );
+        }
         Ok(deleted)
     }
 
@@ -252,7 +452,121 @@ impl SQLiteSessionStore {
         )
     }
 
+    /// 基于 SQLite FTS5 + BM25 的跨会话长时记忆全文检索:
+    /// 自动排除当前正在进行的会话 (`exclude_session`) 与临时子代理草稿会话 (`sub:*`),
+    /// 并提取命中关键词的真实对话片段。
+    pub fn search_fts(
+        &self,
+        query: &str,
+        exclude_session: Option<&str>,
+        limit: usize,
+    ) -> Vec<SessionSearchHit> {
+        let limit = limit.clamp(1, 25);
+        let Some((fts_expr, raw_terms)) = build_fts5_match_query(query) else {
+            return Vec::new();
+        };
+        let excluded = exclude_session.unwrap_or("");
+        let conn = self.conn.lock();
+        let sql = "SELECT s.key, s.channel, s.messages, s.updated_at, (-bm25(sessions_fts)) AS score
+                   FROM sessions_fts
+                   JOIN sessions s ON s.key = sessions_fts.session_key
+                   WHERE sessions_fts MATCH ?1
+                     AND s.key != ?2
+                     AND s.key NOT LIKE 'sub:%'
+                   ORDER BY score DESC, s.updated_at DESC
+                   LIMIT ?3";
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(
+            rusqlite::params![fts_expr, excluded, limit as i64],
+            |row| {
+                let key: String = row.get(0)?;
+                let channel: String = row.get(1)?;
+                let messages_str: String = row.get(2)?;
+                let updated_at: i64 = row.get(3)?;
+                let score: f64 = row.get(4)?;
+                Ok((key, channel, messages_str, updated_at, score))
+            },
+        ) else {
+            return Vec::new();
+        };
+
+        let mut hits = Vec::new();
+        for (session_key, channel, messages_str, updated_at, score) in rows.filter_map(|r| r.ok())
+        {
+            let messages: Vec<Message> = serde_json::from_str(&messages_str).unwrap_or_default();
+            let lines = extract_session_searchable_lines(&messages);
+            let mut snippets: Vec<String> = lines
+                .iter()
+                .filter(|(_, txt)| {
+                    let lower = txt.to_lowercase();
+                    raw_terms.iter().any(|term| lower.contains(term))
+                })
+                .rev()
+                .take(3)
+                .map(|(role, txt)| {
+                    let clipped: String = txt.chars().take(280).collect();
+                    format!("[{}] {}", role, clipped)
+                })
+                .collect();
+            snippets.reverse();
+            if snippets.is_empty() {
+                snippets = lines
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .map(|(role, txt)| {
+                        let clipped: String = txt.chars().take(200).collect();
+                        format!("[{}] {}", role, clipped)
+                    })
+                    .collect();
+                snippets.reverse();
+            }
+            hits.push(SessionSearchHit {
+                session_key,
+                channel,
+                updated_at,
+                score,
+                snippets,
+            });
+        }
+        hits
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Vec<Session> {
+        if let Some((fts_expr, _)) = build_fts5_match_query(query) {
+            let conn = self.conn.lock();
+            let fts_sql = "SELECT s.key, s.channel, s.parent_session_id, s.messages, s.created_at, s.updated_at
+                           FROM sessions_fts
+                           JOIN sessions s ON s.key = sessions_fts.session_key
+                           WHERE sessions_fts MATCH ?1
+                           ORDER BY (-bm25(sessions_fts)) DESC, s.updated_at DESC
+                           LIMIT ?2";
+            if let Ok(mut stmt) = conn.prepare(fts_sql) {
+                if let Ok(rows) =
+                    stmt.query_map(rusqlite::params![fts_expr, limit as i64], |row| {
+                        let messages_str: String = row.get(3)?;
+                        let parent_id: Option<String> = row.get(2).ok();
+                        let messages: Vec<Message> =
+                            serde_json::from_str(&messages_str).unwrap_or_default();
+                        Ok(Session {
+                            key: row.get(0)?,
+                            channel: row.get(1)?,
+                            parent_session_id: parent_id,
+                            messages,
+                            created_at: row.get(4)?,
+                            updated_at: row.get(5)?,
+                        })
+                    })
+                {
+                    let found: Vec<Session> = rows.filter_map(|r| r.ok()).collect();
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+            };
+        }
         let conn = self.conn.lock();
         let sql = "SELECT key, channel, parent_session_id, messages, created_at, updated_at
              FROM sessions
@@ -670,6 +984,89 @@ mod tests {
 
         assert_eq!(store.cleanup_events(-1).unwrap(), 2, "清理应删掉两条记录");
         assert!(store.mark_event_seen("om_msg_1"), "清理后可再次处理");
+
+        std::fs::remove_dir_all(&temp_dir).ok();
+    }
+
+    #[test]
+    fn test_sqlite_session_store_fts5_cjk_and_bm25_and_exclusion() {
+        let temp_dir = std::env::temp_dir().join(format!("rustclaw_fts5_{}", uuid::Uuid::new_v4()));
+        let db_path = temp_dir.join("fts.db");
+        let store = SQLiteSessionStore::new(&db_path).unwrap();
+
+        store
+            .insert(&Session {
+                key: "sess-foshan-ops".to_string(),
+                channel: "feishu".to_string(),
+                parent_session_id: None,
+                messages: vec![
+                    Message {
+                        role: Role::User,
+                        content: Content::text("顺德机房的 Tailscale 网关部署在 100.64.0.10"),
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        content: Content::text("已记录：佛山顺德节点 100.64.0.10 负责运行 myclaw 网关。"),
+                    },
+                ],
+                created_at: 1000,
+                updated_at: 2000,
+            })
+            .unwrap();
+
+        store
+            .insert(&Session {
+                key: "sess-weather".to_string(),
+                channel: "feishu".to_string(),
+                parent_session_id: None,
+                messages: vec![Message {
+                    role: Role::User,
+                    content: Content::text("佛山今天多少度"),
+                }],
+                created_at: 1500,
+                updated_at: 2500,
+            })
+            .unwrap();
+
+        // 临时子代理会话 sub:* 应默认从跨会话用户记忆检索中过滤
+        store
+            .insert(&Session {
+                key: "sub:temp-research".to_string(),
+                channel: "subagent".to_string(),
+                parent_session_id: Some("sess-foshan-ops".to_string()),
+                messages: vec![Message {
+                    role: Role::Assistant,
+                    content: Content::text("顺德机房 Tailscale 网关临时草稿"),
+                }],
+                created_at: 1800,
+                updated_at: 2800,
+            })
+            .unwrap();
+
+        store
+            .insert(&Session {
+                key: "sess-current".to_string(),
+                channel: "feishu".to_string(),
+                parent_session_id: None,
+                messages: vec![Message {
+                    role: Role::User,
+                    content: Content::text("我之前说的顺德机房网关 IP 是多少"),
+                }],
+                created_at: 3000,
+                updated_at: 3000,
+            })
+            .unwrap();
+
+        let hits = store.search_fts("顺德 网关 Tailscale", Some("sess-current"), 5);
+        assert_eq!(hits.len(), 1, "应排除当前会话与 sub:* 草稿会话: {:?}", hits);
+        assert_eq!(hits[0].session_key, "sess-foshan-ops");
+        assert!(hits[0].snippets.iter().any(|s| s.contains("100.64.0.10")));
+
+        // 同时命中多词 ("佛山 顺德") 的会话 BM25 排名高于仅命中单词 ("佛山") 的会话
+        let ranked = store.search_fts("佛山 顺德", Some("sess-current"), 5);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].session_key, "sess-foshan-ops");
+        assert_eq!(ranked[1].session_key, "sess-weather");
 
         std::fs::remove_dir_all(&temp_dir).ok();
     }

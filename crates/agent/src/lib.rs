@@ -5,7 +5,7 @@ use rustclaw_protocol::{Message, Envelope, Role, Content, ToolCallSpec};
 use rustclaw_tool::{ToolRegistry, ToolCall, ToolPolicy};
 use std::future::Future;
 use std::pin::Pin;
-use builtin_tools::{MemoryTool, SkillManageTool};
+use builtin_tools::{MemoryTool, PlanManageTool, PlanStep, SessionSearchTool, SkillManageTool, SubAgentMode};
 use rustclaw_provider::ProviderClient;
 use rustclaw_memory::MemoryProvider;
 use rustclaw_compression::ContextCompressor;
@@ -60,11 +60,13 @@ pub struct AgentRuntime {
     tool_registry: Arc<ToolRegistry>,          // 工具注册表
     provider_client: ProviderClient,           // LLM 提供商客户端
     memory_manager: Option<Arc<dyn MemoryProvider>>, // 可选: 记忆后端 (G6: trait 抽象)
+    skill_manager: Option<Arc<rustclaw_skill::SkillManager>>, // 可选: 技能管理器 (供 SOP 目录注入)
     context_compressor: Option<Arc<ContextCompressor>>, // 可选: 上下文压缩器
     event_callback: Option<Arc<EventCallback>>, // 可选: 事件回调
     iteration_budget: Option<u32>,             // 可选: 迭代预算 (父子Agent共享)
     session_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>, // 会话锁
     cancel_tokens: DashMap<String, tokio::sync::watch::Sender<bool>>, // P1-5: 会话取消句柄
+    session_plans: Arc<DashMap<String, Vec<PlanStep>>>, // 每会话结构化步骤计划
     base_system_prompt: String,                 // 基础系统提示
     tool_policy: ToolPolicy,                    // G1: 工具策略 (允许/拒绝/需审批)
     approval_hook: Option<ApprovalHook>,        // G1: 工具审批回调 (fail-closed)
@@ -78,10 +80,14 @@ const DEFAULT_BASE_SYSTEM_PROMPT: &str = r#"你是 RustClaw，一个专业、自
    - 查天气一律优先调用 `weather_reach`（直接传入城市名，如 `"佛山"`）。
    - 查新闻、科技动态、资料事实优先调用 `search_reach`；查询国际科技/AI发布动态（如 OpenAI、Google、NVIDIA）时，建议同时包含核心英文关键词（例如 `"OpenAI GPT 6.3 release"`）以获得最权威的一手报道。
    - 若搜索摘要不足以确认细节，再用 `web_reach` 读取排名前列的权威原文链接。
-2. **工具调用纪律**：
+2. **多步规划、上下文隔离与记忆检索**：
+   - 遇到包含 3 个及以上步骤的复杂任务（如多源深度对比、代码排查与修改、综合报告），先调用 `plan_manage` 建立步骤清单并在推进过程中更新状态。
+   - 若需要开展多角度并发调研或大范围代码探索，优先调用 `spawn_subagent`（默认 `mode="research"` 只读隔离模式，支持 `tasks` 并发扇出），由子代理在独立上下文内吸收原始噪音并返回精炼结论。
+   - 当用户提及“我之前说过/上次配置的 IP/历史讨论”等跨会话信息时，调用 `session_search` 检索过往历史会话，或用 `memory` (`action="search"`) 检索长期记忆。
+3. **工具调用纪律**：
    - 直接使用原生工具调用 (native tool calling) 机制传参，参数严格符合 JSON Schema。
    - 不要用完全相同的参数重复调用同一工具；若某次搜索结果为空，请精简或换用中英文关键词重试。
-3. **高质量回答**：
+4. **高质量回答**：
    - 基于工具返回的真实证据作答，明确给出核心结论、具体时间、关键数据与信息来源。
    - 若检索了最新权威来源仍未发现官方发布，应如实说明当前检索到的最新版本与动态，区分官方事实与传闻。
    - 默认使用清晰、自然的中文回答，直击重点，不输出多余套话。"#;
@@ -457,17 +463,21 @@ impl AgentRuntime {
     pub fn new_with_reach_config(config: AgentConfig, reach_config: Option<rustclaw_tool::ReachConfig>) -> Self {
         let registry = Arc::new(ToolRegistry::new());
         registry.register_all_tools_with_config(reach_config);
+        let session_plans = Arc::new(DashMap::new());
+        registry.register(Arc::new(PlanManageTool::new(session_plans.clone())));
         Self {
             config: config.clone(),
             session_manager: SessionManager::new(100, config.session_ttl_seconds),
             tool_registry: registry,
             provider_client: ProviderClient::new(None),
             memory_manager: None,
+            skill_manager: None,
             context_compressor: None,
             event_callback: None,
             iteration_budget: None,
             session_locks: DashMap::new(),
             cancel_tokens: DashMap::new(),
+            session_plans,
             base_system_prompt: DEFAULT_BASE_SYSTEM_PROMPT.to_string(),
             tool_policy: ToolPolicy::permissive(),
             approval_hook: None,
@@ -499,8 +509,10 @@ impl AgentRuntime {
     }
 
     /// 注入 SkillManager 并把 Skill 管理暴露为 Agent 可调用工具,实现自我进化闭环。
-    pub fn with_skill_manager(self, skills: Arc<rustclaw_skill::SkillManager>) -> Self {
-        self.tool_registry.register(Arc::new(SkillManageTool::new(skills)));
+    pub fn with_skill_manager(mut self, skills: Arc<rustclaw_skill::SkillManager>) -> Self {
+        self.tool_registry
+            .register(Arc::new(SkillManageTool::new(skills.clone())));
+        self.skill_manager = Some(skills);
         self
     }
 
@@ -510,8 +522,16 @@ impl AgentRuntime {
     }
 
     pub fn with_session_store(mut self, store: Arc<rustclaw_storage::SQLiteSessionStore>) -> Self {
+        self.tool_registry
+            .register(Arc::new(SessionSearchTool::new(store.clone())));
         self.session_manager = self.session_manager.with_store(store);
         self
+    }
+
+    /// 在自定义 `with_tools(registry)` 场景下按需显式挂载 `plan_manage` 工具。
+    pub fn enable_plan_tool(&self) {
+        self.tool_registry
+            .register(Arc::new(PlanManageTool::new(self.session_plans.clone())));
     }
 
     pub fn with_event_callback(mut self, callback: EventCallback) -> Self {
@@ -563,9 +583,21 @@ impl AgentRuntime {
         envelope: Envelope,
         budget_override: Option<u32>,
     ) -> Result<AgentResponse, AgentError> {
+        self.process_with_loop_options(envelope, budget_override, None, None)
+            .await
+    }
+
+    async fn process_with_loop_options(
+        &self,
+        envelope: Envelope,
+        budget_override: Option<u32>,
+        policy_override: Option<ToolPolicy>,
+        extra_system_instruction: Option<&str>,
+    ) -> Result<AgentResponse, AgentError> {
         let session_key = envelope.session_key.clone();
-        // P2-17: 按调用者取有效工具策略 (未配置覆盖时即全局策略)
-        let policy = self.tool_policy.for_principal(envelope.principal.as_deref());
+        // P2-17: 按调用者取有效工具策略 (子 Agent 只读模式可传入收紧后的 policy_override)
+        let policy = policy_override
+            .unwrap_or_else(|| self.tool_policy.for_principal(envelope.principal.as_deref()));
 
         // P1-5: 注册取消句柄 (在拿会话锁之前注册,排队中的请求也能被取消)
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -700,11 +732,29 @@ impl AgentRuntime {
             };
 
             let is_badge = session_key.starts_with("badge-chat:") || session_key.starts_with("badge-web:");
-            let effective_system_prompt = self.build_effective_system_prompt(is_badge, !tool_schemas.is_empty());
+            let mut effective_system_prompt =
+                self.build_effective_system_prompt(is_badge, !tool_schemas.is_empty());
+            if let Some(extra_inst) = extra_system_instruction {
+                if !extra_inst.trim().is_empty() {
+                    effective_system_prompt.push_str("\n\n");
+                    effective_system_prompt.push_str(extra_inst.trim());
+                }
+            }
 
-            // 组装本轮发送给 LLM 的消息 (临时,不落盘): [base_system, memory?, ...history]
+            // 组装本轮发送给 LLM 的消息 (临时,不落盘): [base_system, memory?, active_plan?, ...history]
             // G2: 稳定的 base system prompt 置于最前,保证可缓存前缀稳定。
             let mut messages = history;
+            if let Some(plan_ref) = self.session_plans.get(&session_key) {
+                if let Some(plan_block) = builtin_tools::format_active_plan(&plan_ref) {
+                    messages.insert(
+                        0,
+                        Message {
+                            role: Role::System,
+                            content: Content::text(plan_block),
+                        },
+                    );
+                }
+            }
             if let Some(ref memory) = self.memory_manager {
                 let memory_text = memory.get_memory_text();
                 if !memory_text.is_empty() {
@@ -1450,12 +1500,22 @@ impl AgentRuntime {
             )));
         }
 
-        // G10: spawn_subagent 需要知道父会话以记谱系 — 注入保留参数 (仅此内置工具)。
+        // G10 / Item 5: 内置会话关联工具需要感知当前会话 key (不来自模型,由内核安全注入)。
         let mut arguments = tool_call.arguments.clone();
         if tool_call.name == builtin_tools::SUBAGENT_TOOL_NAME {
             if let Some(obj) = arguments.as_object_mut() {
                 obj.insert(
                     "_parent_session_key".to_string(),
+                    serde_json::Value::String(session_key.to_string()),
+                );
+            }
+        } else if matches!(
+            tool_call.name.as_str(),
+            builtin_tools::SESSION_SEARCH_TOOL_NAME | builtin_tools::PLAN_MANAGE_TOOL_NAME
+        ) {
+            if let Some(obj) = arguments.as_object_mut() {
+                obj.insert(
+                    "_current_session_key".to_string(),
                     serde_json::Value::String(session_key.to_string()),
                 );
             }
@@ -1495,21 +1555,57 @@ impl AgentRuntime {
 
     pub fn delete_session(&self, key: &str) {
         self.session_manager.delete(key);
-        // R1: 同步移除会话锁,避免 DashMap 无界增长
+        // R1: 同步移除会话锁与活跃计划,避免 DashMap 无界增长
         self.session_locks.remove(key);
         self.cancel_tokens.remove(key);
+        self.session_plans.remove(key);
     }
 
-    /// G10: 以受限预算派生一个子 Agent 执行独立子任务。
-    ///
-    /// 子会话 key `sub:<uuid>`,channel `subagent`,谱系经 `parent_session_id` 指回父会话;
-    /// 子 Agent 复用同一工具注册表/策略/记忆,但迭代预算受 `budget` 上限约束。
-    /// 返回 (子会话 key, 最终文本)。
+    /// 构造研究子代理专用的只读工具策略: 在继承基础策略拒绝项的基础上,剥离一切写盘/任意命令/递归派生工具。
+    fn build_research_subagent_policy(&self) -> ToolPolicy {
+        let mut denied = self.tool_policy.denied_tools.clone();
+        for mutating in [
+            "shell_exec",
+            "file_write",
+            "file_edit",
+            "opencode_generate",
+            "skill_manage",
+            "spawn_subagent",
+            "image_gen",
+            "xhs_reach",
+            "boss_zhipin_reach",
+        ] {
+            let name = mutating.to_string();
+            if !denied.contains(&name) {
+                denied.push(name);
+            }
+        }
+        ToolPolicy {
+            allowed_tools: self.tool_policy.allowed_tools.clone(),
+            denied_tools: denied,
+            require_approval: vec![],
+            principals: Default::default(),
+        }
+    }
+
+    /// G10: 以受限预算派生一个子 Agent 执行独立子任务 (默认通用模式,兼容直接 Rust 调用方)。
     pub async fn process_subtask(
         &self,
         task: &str,
         parent_session_key: &str,
         budget: u32,
+    ) -> Result<(String, String), AgentError> {
+        self.process_subtask_with_mode(task, parent_session_key, budget, SubAgentMode::General)
+            .await
+    }
+
+    /// 按指定隔离模式 (`Research` 只读上下文隔离 / `General` 通用) 派生受限预算子 Agent。
+    pub async fn process_subtask_with_mode(
+        &self,
+        task: &str,
+        parent_session_key: &str,
+        budget: u32,
+        mode: SubAgentMode,
     ) -> Result<(String, String), AgentError> {
         let child_key = format!("sub:{}", Uuid::new_v4());
         let lane = route_lane(&child_key);
@@ -1521,7 +1617,20 @@ impl AgentRuntime {
             &child_key,
             Message { role: Role::User, content: Content::text(task) },
         );
-        let resp = self.process_with_loop_budget(envelope, Some(budget)).await?;
+        let (policy_override, extra_prompt) = match mode {
+            SubAgentMode::Research => (
+                Some(self.build_research_subagent_policy()),
+                Some(
+                    "## 独立研究子代理模式 (只读上下文隔离)\n\
+                     你正在独立的只读子会话中为父智能体执行专项调研或代码核查。请主动利用只读搜索与查看工具搜集一手证据，交叉核实关键事实、版本号、日期或文件路径与行号；最终仅向父会话返回一份结构紧凑、论据确凿、附带明确来源（URL 或文件路径:行号）的结论报告，不要倾倒未经提炼的原始长文。",
+                ),
+            ),
+            SubAgentMode::General => (None, None),
+        };
+
+        let resp = self
+            .process_with_loop_options(envelope, Some(budget), policy_override, extra_prompt)
+            .await?;
         let text = match resp.message.content {
             Content::Text(t) => t,
             Content::Structured { text, .. } => text.unwrap_or_default(),
@@ -1546,6 +1655,7 @@ impl AgentRuntime {
         let removed = self.session_manager.cleanup_expired();
         for key in &removed {
             self.session_locks.remove(key);
+            self.session_plans.remove(key);
         }
         // 回收不再对应活跃会话、且无在途持有者的锁条目
         self.session_locks
@@ -2642,5 +2752,265 @@ mod tests {
         assert!(matches!(&resp.message.content, Content::Text(t) if t.contains("最终答案")));
         // 相同参数的底层工具实际只执行了 1 次,后续重复调用全部被拦截提示并最终强制无工具收敛!
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_plan_manage_and_context_injection() {
+        use std::sync::Mutex;
+
+        let seen_system_blocks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        struct PlanFlowProvider {
+            turn: AtomicUsize,
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl rustclaw_provider::LlmProvider for PlanFlowProvider {
+            async fn complete(&self, _m: Vec<Message>) -> Result<String, rustclaw_provider::ProviderError> {
+                Ok("ok".to_string())
+            }
+            async fn complete_with_tools(
+                &self,
+                messages: Vec<Message>,
+                _tools: Vec<serde_json::Value>,
+            ) -> Result<(String, Vec<serde_json::Value>), rustclaw_provider::ProviderError> {
+                let sys_concat = messages
+                    .iter()
+                    .filter(|m| m.role == Role::System)
+                    .filter_map(|m| match &m.content {
+                        Content::Text(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.seen.lock().unwrap().push(sys_concat);
+
+                match self.turn.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok((
+                        String::new(),
+                        vec![serde_json::json!({
+                            "id": "p1",
+                            "name": "plan_manage",
+                            "arguments": {
+                                "action": "update",
+                                "steps": [
+                                    {"title": "检索一手发布公告", "status": "done"},
+                                    {"title": "交叉核验定价与参数", "status": "in_progress"}
+                                ]
+                            }
+                        })],
+                    )),
+                    1 => Ok((
+                        String::new(),
+                        vec![serde_json::json!({
+                            "id": "p2",
+                            "name": "plan_manage",
+                            "arguments": {
+                                "action": "update",
+                                "steps": [
+                                    {"title": "检索一手发布公告", "status": "done"},
+                                    {"title": "交叉核验定价与参数", "status": "done"}
+                                ]
+                            }
+                        })],
+                    )),
+                    _ => Ok(("所有计划步骤已完成".to_string(), vec![])),
+                }
+            }
+            async fn stream_complete(&self, _m: Vec<Message>) -> rustclaw_provider::TokenStream {
+                Box::pin(futures_util::stream::iter(vec![]))
+            }
+            async fn list_models(&self) -> Result<Vec<String>, rustclaw_provider::ProviderError> {
+                Ok(vec![])
+            }
+        }
+
+        let rt = AgentRuntime::new(AgentConfig::default()).with_provider(ProviderClient::new(Some(
+            Arc::new(PlanFlowProvider {
+                turn: AtomicUsize::new(0),
+                seen: seen_system_blocks.clone(),
+            }),
+        )));
+
+        let env = Envelope::new("http", "sess-plan", Message {
+            role: Role::User,
+            content: Content::text("执行多步调研"),
+        });
+        let resp = rt.process_with_loop(env).await.unwrap();
+        assert!(matches!(&resp.message.content, Content::Text(t) if t.contains("已完成")));
+
+        let blocks = seen_system_blocks.lock().unwrap();
+        assert_eq!(blocks.len(), 3);
+        // 第 2 轮 (turn=1) 有未完成步骤,必须注入 [当前任务执行计划]
+        assert!(blocks[1].contains("[当前任务执行计划]"));
+        assert!(blocks[1].contains("[~] 交叉核验定价与参数"));
+        // 第 3 轮 (turn=2) 全部 done,不再重复注入冗余计划头
+        assert!(!blocks[2].contains("[当前任务执行计划]"));
+    }
+
+    #[tokio::test]
+    async fn test_session_search_and_memory_search_tools() {
+        let temp_dir = std::env::temp_dir().join(format!("rustclaw_agent_fts_{}", Uuid::new_v4()));
+        let store = Arc::new(
+            rustclaw_storage::SQLiteSessionStore::new(temp_dir.join("state.db")).unwrap(),
+        );
+        store
+            .insert(&rustclaw_storage::Session {
+                key: "old-chat-1".to_string(),
+                channel: "feishu".to_string(),
+                parent_session_id: None,
+                messages: vec![
+                    Message {
+                        role: Role::User,
+                        content: Content::text("记住我们的测试网关端口是 18789，跑在 node10 机器上"),
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        content: Content::text("好的，node10 的 myclaw 网关端口 18789 已确认。"),
+                    },
+                ],
+                created_at: 100,
+                updated_at: 200,
+            })
+            .unwrap();
+
+        let mem = Arc::new(rustclaw_memory::MemoryManager::new(
+            temp_dir.join("MEMORY.md"),
+            2200,
+            1375,
+        ));
+        mem.add_entry("主力备用模型为 NVIDIA Nemotron 3.5 Lightning 30B").unwrap();
+
+        let rt = AgentRuntime::new(AgentConfig::default())
+            .with_session_store(store)
+            .with_memory(mem);
+
+        let search_tool = rt
+            .tool_registry()
+            .get("session_search")
+            .expect("session_search must be registered");
+        let res = search_tool
+            .execute(serde_json::json!({
+                "query": "node10 18789",
+                "_current_session_key": "current-chat"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res["count"], 1);
+        assert_eq!(res["results"][0]["session_key"], "old-chat-1");
+
+        let mem_tool = rt.tool_registry().get("memory").unwrap();
+        let mem_res = mem_tool
+            .execute(serde_json::json!({
+                "action": "search",
+                "query": "Nemotron"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mem_res["count"], 1);
+        assert!(mem_res["matches"][0]
+            .as_str()
+            .unwrap()
+            .contains("Nemotron 3.5"));
+
+        std::fs::remove_dir_all(&temp_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn test_subagent_research_mode_readonly_isolation_and_parallel_fanout() {
+        use std::sync::Mutex;
+
+        let child_visible_tools: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct ResearchFanoutProvider {
+            parent_called: AtomicUsize,
+            child_tools: Arc<Mutex<Vec<Vec<String>>>>,
+        }
+        #[async_trait::async_trait]
+        impl rustclaw_provider::LlmProvider for ResearchFanoutProvider {
+            async fn complete(&self, _m: Vec<Message>) -> Result<String, rustclaw_provider::ProviderError> {
+                Ok("ok".to_string())
+            }
+            async fn complete_with_tools(
+                &self,
+                messages: Vec<Message>,
+                tools: Vec<serde_json::Value>,
+            ) -> Result<(String, Vec<serde_json::Value>), rustclaw_provider::ProviderError> {
+                let is_child = messages.iter().any(|m| match &m.content {
+                    Content::Text(t) => t.contains("独立研究子代理模式"),
+                    _ => false,
+                });
+                if is_child {
+                    let names: Vec<String> = tools
+                        .iter()
+                        .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
+                        .map(str::to_owned)
+                        .collect();
+                    self.child_tools.lock().unwrap().push(names);
+                    let user_q = messages
+                        .iter()
+                        .rev()
+                        .find_map(|m| match (&m.role, &m.content) {
+                            (Role::User, Content::Text(t)) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    return Ok((format!("调研结论: {}", user_q), vec![]));
+                }
+
+                if self.parent_called.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok((
+                        String::new(),
+                        vec![serde_json::json!({
+                            "id": "fan_1",
+                            "name": "spawn_subagent",
+                            "arguments": {
+                                "tasks": ["核查 GPT-6.3 发布公告", "核查佛山今日天气"],
+                                "mode": "research",
+                                "max_iterations": 3
+                            }
+                        })],
+                    ))
+                } else {
+                    Ok(("父会话汇总完毕".to_string(), vec![]))
+                }
+            }
+            async fn stream_complete(&self, _m: Vec<Message>) -> rustclaw_provider::TokenStream {
+                Box::pin(futures_util::stream::iter(vec![]))
+            }
+            async fn list_models(&self) -> Result<Vec<String>, rustclaw_provider::ProviderError> {
+                Ok(vec![])
+            }
+        }
+
+        let rt = Arc::new(
+            AgentRuntime::new(AgentConfig::default()).with_provider(ProviderClient::new(Some(
+                Arc::new(ResearchFanoutProvider {
+                    parent_called: AtomicUsize::new(0),
+                    child_tools: child_visible_tools.clone(),
+                }),
+            ))),
+        );
+        rt.enable_subagent();
+
+        let env = Envelope::new("http", "sess-research-parent", Message {
+            role: Role::User,
+            content: Content::text("并行核查两件事"),
+        });
+        let resp = rt.process_with_loop(env).await.unwrap();
+        assert!(matches!(&resp.message.content, Content::Text(t) if t == "父会话汇总完毕"));
+
+        let seen = child_visible_tools.lock().unwrap();
+        assert_eq!(seen.len(), 2, "两个并行研究子代理都应执行");
+        for tool_list in seen.iter() {
+            assert!(tool_list.contains(&"search_reach".to_string()));
+            assert!(tool_list.contains(&"weather_reach".to_string()));
+            assert!(tool_list.contains(&"file_read".to_string()));
+            // 研究子代理严禁暴露任何写盘、任意命令或递归派生工具!
+            assert!(!tool_list.contains(&"file_write".to_string()));
+            assert!(!tool_list.contains(&"file_edit".to_string()));
+            assert!(!tool_list.contains(&"shell_exec".to_string()));
+            assert!(!tool_list.contains(&"spawn_subagent".to_string()));
+            assert!(!tool_list.contains(&"skill_manage".to_string()));
+        }
     }
 }

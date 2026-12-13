@@ -256,6 +256,15 @@ pub struct ReachConfig {
     /// 自建 SearXNG 实例地址 (可选,如 http://127.0.0.1:8888)
     #[serde(default)]
     pub searxng_url: Option<String>,
+    /// Google Gemini 原生 Search Grounding API Key (可选,未配时自动复用 [[providers]] 中的 Gemini 密钥或 GEMINI_API_KEY)
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
+    /// Google Gemini 原生 API Base URL (可选,默认 https://generativelanguage.googleapis.com)
+    #[serde(default)]
+    pub gemini_base_url: Option<String>,
+    /// Google Gemini Grounding 专用模型 (可选,未配时复用 Gemini provider 默认模型或 gemini-2.5-flash)
+    #[serde(default)]
+    pub gemini_grounding_model: Option<String>,
     #[serde(default = "default_xhs_mcp_endpoint")]
     pub xhs_mcp_endpoint: String,
     #[serde(default)]
@@ -338,6 +347,9 @@ impl Default for ReachConfig {
             tavily_api_key: None,
             brave_api_key: None,
             searxng_url: None,
+            gemini_api_key: None,
+            gemini_base_url: None,
+            gemini_grounding_model: None,
             xhs_mcp_endpoint: default_xhs_mcp_endpoint(),
             xhs_cookie: None,
             image_gen_base_url: None,

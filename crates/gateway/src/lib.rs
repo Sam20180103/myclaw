@@ -212,6 +212,8 @@ impl Gateway {
             custom_system_prompt: config.agent.system_prompt.clone(),
         };
         
+        let (auto_gemini_key, auto_gemini_base, auto_gemini_model) =
+            Self::resolve_gemini_grounding_from_providers(&config.providers);
         let reach_config = rustclaw_tool::ReachConfig {
             web_endpoint: config.tools.reach.web_endpoint.clone(),
             web_timeout_ms: config.tools.reach.web_timeout_ms,
@@ -230,6 +232,14 @@ impl Gateway {
             tavily_api_key: config.tools.reach.tavily_api_key.clone(),
             brave_api_key: config.tools.reach.brave_api_key.clone(),
             searxng_url: config.tools.reach.searxng_url.clone(),
+            gemini_api_key: config.tools.reach.gemini_api_key.clone().or(auto_gemini_key),
+            gemini_base_url: config.tools.reach.gemini_base_url.clone().or(auto_gemini_base),
+            gemini_grounding_model: config
+                .tools
+                .reach
+                .gemini_grounding_model
+                .clone()
+                .or(auto_gemini_model),
             xhs_mcp_endpoint: config.tools.reach.xhs_mcp_endpoint.clone(),
             xhs_cookie: config.tools.reach.xhs_cookie.clone(),
             image_gen_base_url: config.tools.reach.image_gen_base_url.clone(),
@@ -551,6 +561,50 @@ impl Gateway {
     /// P0-4: 入站事件判重。`true` = 首次见到,应当处理;`false` = 重复投递,必须丢弃。
     fn is_new_event(&self, event_id: &str) -> bool {
         event_is_new(&self.store, event_id)
+    }
+
+    /// 自动从已配置的 `[[providers]]` 中提取 Gemini 原生凭据供 `search_reach` 启用 Google Search Grounding。
+    fn resolve_gemini_grounding_from_providers(
+        providers: &[ProviderConfig],
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        for p in providers {
+            let ptype = p.provider_type.trim().to_ascii_lowercase();
+            let pname = p.name.trim().to_ascii_lowercase();
+            let model_hint = p.default_model.as_deref().unwrap_or("").to_ascii_lowercase();
+            let is_gemini = matches!(ptype.as_str(), "gemini" | "google")
+                || pname.contains("gemini")
+                || pname.contains("google")
+                || model_hint.contains("gemini")
+                || model_hint.contains("hydrogen");
+            if !is_gemini {
+                continue;
+            }
+            let api_key = p
+                .api_key
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("GEMINI_API_KEY").ok())
+                .or_else(|| std::env::var("GOOGLE_API_KEY").ok())
+                .filter(|s| !s.trim().is_empty());
+            if api_key.is_none() {
+                continue;
+            }
+            let native_base = p.base_url.as_deref().map(|b| {
+                let trimmed = b.trim().trim_end_matches('/');
+                trimmed
+                    .strip_suffix("/v1beta/openai")
+                    .or_else(|| trimmed.strip_suffix("/openai"))
+                    .or_else(|| trimmed.strip_suffix("/v1beta"))
+                    .unwrap_or(trimmed)
+                    .to_string()
+            });
+            let model = p
+                .default_model
+                .clone()
+                .filter(|s| !s.trim().is_empty());
+            return (api_key, native_base, model);
+        }
+        (None, None, None)
     }
 
     fn create_provider_client(providers: &[ProviderConfig]) -> ProviderClient {

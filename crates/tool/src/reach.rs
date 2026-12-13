@@ -123,6 +123,12 @@ pub struct ReachConfig {
     pub brave_api_key: Option<String>,
     #[serde(default)]
     pub searxng_url: Option<String>,
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
+    #[serde(default)]
+    pub gemini_base_url: Option<String>,
+    #[serde(default)]
+    pub gemini_grounding_model: Option<String>,
     pub xhs_mcp_endpoint: String,
     pub xhs_cookie: Option<String>,
     pub image_gen_base_url: Option<String>,
@@ -151,6 +157,9 @@ impl Default for ReachConfig {
             tavily_api_key: None,
             brave_api_key: None,
             searxng_url: None,
+            gemini_api_key: None,
+            gemini_base_url: None,
+            gemini_grounding_model: None,
             xhs_mcp_endpoint: "http://127.0.0.1:8085".to_string(),
             xhs_cookie: None,
             image_gen_base_url: None,
@@ -3186,6 +3195,290 @@ fn clean_conversational_query(raw: &str) -> String {
     owned.trim().trim_matches(|c: char| matches!(c, '?' | '？' | '。' | '!')).to_string()
 }
 
+/// 当中文检索词同时包含英文科技实体/模型版本号时 (如 `"查gpt 6.3是否已经发布"` / `"Claude 4.5 评测"`),
+/// 自动提炼高信噪比的纯英文并行检索词 (如 `"gpt 6.3 release"` / `"Claude 4.5 benchmark"`),
+/// 让英文一手科技信源也能被同时检索命中。
+pub fn expand_bilingual_tech_query(raw: &str) -> Option<String> {
+    let has_cjk = raw.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if !has_cjk {
+        return None;
+    }
+    let cleaned = clean_conversational_query(raw);
+    let mut ascii_tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+') {
+            current.push(ch);
+        } else if !current.is_empty() {
+            let trimmed = current.trim_matches(|c: char| matches!(c, '.' | '-' | '_'));
+            if !trimmed.is_empty() {
+                ascii_tokens.push(trimmed.to_string());
+            }
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        let trimmed = current.trim_matches(|c: char| matches!(c, '.' | '-' | '_'));
+        if !trimmed.is_empty() {
+            ascii_tokens.push(trimmed.to_string());
+        }
+    }
+    // 至少包含一个英文字母实体 (排除纯数字如 "2026年12月")
+    if !ascii_tokens
+        .iter()
+        .any(|t| t.chars().any(|c| c.is_ascii_alphabetic()))
+    {
+        return None;
+    }
+
+    const INTENT_MAP: &[(&str, &str)] = &[
+        ("发布", "release"),
+        ("上线", "launch"),
+        ("更新", "update"),
+        ("新特性", "features"),
+        ("提升", "improvements"),
+        ("价格", "pricing"),
+        ("定价", "pricing"),
+        ("评测", "benchmark"),
+        ("跑分", "benchmark"),
+        ("对比", "comparison"),
+        ("开源", "open source"),
+        ("文档", "documentation"),
+        ("漏洞", "vulnerability"),
+    ];
+    for (zh, en) in INTENT_MAP {
+        if raw.contains(zh)
+            && !ascii_tokens
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(en))
+        {
+            ascii_tokens.push((*en).to_string());
+        }
+    }
+
+    let expanded = ascii_tokens.join(" ");
+    (expanded.len() >= 3).then_some(expanded)
+}
+
+/// 拆分查询词为用于相关性打分的 token 列表 (保留形如 `6.3` 的版本号、英文词与中文二元词组)。
+fn extract_query_scoring_tokens(query: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let lower = query.to_lowercase();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        let t = buf.trim_matches(|c: char| matches!(c, '.' | '-' | '_'));
+        if t.len() >= 2 && !matches!(t, "the" | "and" | "for" | "with" | "how" | "what") {
+            out.push(t.to_string());
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut Vec<String>| {
+        if buf.len() == 2 {
+            out.push(buf.iter().collect());
+        } else if buf.len() > 2 {
+            for win in buf.windows(2) {
+                let bi: String = win.iter().collect();
+                if !matches!(bi.as_str(), "是否" | "已经" | "一下" | "什么" | "怎么" | "如何") {
+                    out.push(bi);
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-') {
+            flush_cjk(&mut cjk_buf, &mut tokens);
+            ascii_buf.push(ch);
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            cjk_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_cjk(&mut cjk_buf, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut tokens);
+    flush_cjk(&mut cjk_buf, &mut tokens);
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+/// 对搜索候选条目进行多维相关性打分 (关键词覆盖 + 版本号精确命中 + 摘要信息密度 + 可直抓原文 URL 加权)。
+pub fn score_search_item(
+    query: &str,
+    expanded_en: Option<&str>,
+    title: &str,
+    snippet: &str,
+    url: &str,
+    published: Option<&str>,
+) -> i64 {
+    let mut tokens = extract_query_scoring_tokens(query);
+    if let Some(en) = expanded_en {
+        for t in extract_query_scoring_tokens(en) {
+            if !tokens.contains(&t) {
+                tokens.push(t);
+            }
+        }
+    }
+
+    let title_lower = title.to_lowercase();
+    let snippet_lower = snippet.to_lowercase();
+    let url_lower = url.to_ascii_lowercase();
+    // 把 "gpt-6.3" / "gpt 6.3" 归一化比较辅助字符串
+    let title_norm = title_lower.replace('-', " ");
+    let snippet_norm = snippet_lower.replace('-', " ");
+
+    let mut score: i64 = 0;
+    for tok in &tokens {
+        let is_version = tok.contains('.') && tok.chars().any(|c| c.is_ascii_digit());
+        let title_weight = if is_version { 65 } else { 35 };
+        let snippet_weight = if is_version { 25 } else { 12 };
+
+        if title_lower.contains(tok) || title_norm.contains(tok) {
+            score += title_weight;
+        } else if url_lower.contains(&tok.replace('.', "-")) || url_lower.contains(tok) {
+            score += title_weight / 2;
+        }
+        if snippet_lower.contains(tok) || snippet_norm.contains(tok) {
+            score += snippet_weight;
+        }
+    }
+
+    if snippet.chars().count() >= 60 {
+        score += 10;
+    }
+    if !url_lower.contains("news.google.com/rss/articles") {
+        score += 12;
+    }
+    if published.is_some_and(|p| !p.trim().is_empty()) {
+        score += 5;
+    }
+    score
+}
+
+/// 解析 Google Gemini `generateContent` + `google_search` Grounding 响应:
+/// 返回 `(grounded_answer, web_search_queries, Vec<(title, url, supporting_snippet)>)`。
+pub fn parse_gemini_grounding_response(
+    json: &serde_json::Value,
+) -> Option<(String, Vec<String>, Vec<(String, String, String)>)> {
+    let candidate = json.pointer("/candidates/0")?;
+    let mut answer_parts: Vec<&str> = Vec::new();
+    if let Some(parts) = candidate.pointer("/content/parts").and_then(|v| v.as_array()) {
+        for part in parts {
+            // 跳过 Gemini 内部思考分片 (thought: true)
+            if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                if !txt.trim().is_empty() {
+                    answer_parts.push(txt.trim());
+                }
+            }
+        }
+    }
+    let answer = answer_parts.join("\n").trim().to_string();
+
+    let meta = candidate.get("groundingMetadata");
+    let queries: Vec<String> = meta
+        .and_then(|m| m.get("webSearchQueries"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|q| q.as_str().map(str::trim))
+                .filter(|q| !q.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 按 chunk 下标聚合 groundingSupports 里的证据原句,赋予每条引用真实的支撑摘要
+    let mut chunk_support_texts: HashMap<usize, Vec<String>> = HashMap::new();
+    if let Some(supports) = meta
+        .and_then(|m| m.get("groundingSupports"))
+        .and_then(|v| v.as_array())
+    {
+        for sup in supports {
+            let seg_text = sup
+                .pointer("/segment/text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if seg_text.is_empty() {
+                continue;
+            }
+            if let Some(indices) = sup.get("groundingChunkIndices").and_then(|v| v.as_array()) {
+                for idx in indices.iter().filter_map(|v| v.as_u64()) {
+                    let entry = chunk_support_texts.entry(idx as usize).or_default();
+                    if entry.len() < 3 && !entry.iter().any(|s| s == seg_text) {
+                        entry.push(seg_text.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut citations: Vec<(String, String, String)> = Vec::new();
+    if let Some(chunks) = meta
+        .and_then(|m| m.get("groundingChunks"))
+        .and_then(|v| v.as_array())
+    {
+        for (idx, ch) in chunks.iter().enumerate() {
+            if let Some(web) = ch.get("web") {
+                let Some(uri) = web
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                else {
+                    continue;
+                };
+                let title = web
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(uri)
+                    .to_string();
+                let snippet = chunk_support_texts
+                    .remove(&idx)
+                    .map(|v| v.join(" "))
+                    .unwrap_or_default();
+                citations.push((title, uri.to_string(), snippet));
+            }
+        }
+    }
+
+    if answer.is_empty() && citations.is_empty() {
+        None
+    } else {
+        Some((answer, queries, citations))
+    }
+}
+
+/// 纯算术计算当前 UTC+8 东八区日期字符串 (`YYYY-MM-DD`),无需额外引入时间库依赖。
+fn current_beijing_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 8 * 3600;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct SearchItem {
     title: String,
@@ -3239,6 +3532,161 @@ impl SearchReachTool {
             .clone()
             .or_else(|| std::env::var("SEARXNG_URL").ok())
             .filter(|s| !s.trim().is_empty())
+    }
+
+    fn gemini_grounding_credentials(&self) -> Option<(String, String, String)> {
+        let key = self
+            .config
+            .gemini_api_key
+            .clone()
+            .or_else(|| std::env::var("GEMINI_API_KEY").ok())
+            .or_else(|| std::env::var("GOOGLE_API_KEY").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let base = self
+            .config
+            .gemini_base_url
+            .clone()
+            .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
+            .map(|s| {
+                let t = s.trim().trim_end_matches('/');
+                t.strip_suffix("/v1beta/openai")
+                    .or_else(|| t.strip_suffix("/openai"))
+                    .or_else(|| t.strip_suffix("/v1beta"))
+                    .unwrap_or(t)
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
+        let model = self
+            .config
+            .gemini_grounding_model
+            .clone()
+            .or_else(|| std::env::var("GEMINI_GROUNDING_MODEL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+        Some((key, base, model))
+    }
+
+    /// 调用 Google Gemini 原生 `google_search` Grounding 接口执行服务端 AI 检索与事实核验。
+    /// 内置 429 (30s) / 401-403 (300s) 熔断冷却: 免费额度受限时零延迟降级到内置多源检索,不拖慢响应。
+    async fn search_via_gemini_grounding(
+        &self,
+        api_key: &str,
+        base_url: &str,
+        primary_model: &str,
+        query: &str,
+        limit: usize,
+    ) -> Option<(Option<String>, Vec<String>, Vec<SearchItem>)> {
+        static GROUNDING_COOLDOWN: std::sync::OnceLock<
+            RwLock<HashMap<String, std::time::Instant>>,
+        > = std::sync::OnceLock::new();
+        let cooldowns = GROUNDING_COOLDOWN.get_or_init(|| RwLock::new(HashMap::new()));
+        let cooldown_key = format!("{}|{}", base_url, &api_key[..api_key.len().min(8)]);
+        if let Some(until) = cooldowns.read().get(&cooldown_key).copied() {
+            if std::time::Instant::now() < until {
+                return None;
+            }
+        }
+
+        let today = current_beijing_ymd();
+        let mut candidate_models = vec![primary_model.to_string()];
+        if primary_model != "gemini-2.5-flash" {
+            candidate_models.push("gemini-2.5-flash".to_string());
+        }
+
+        for (attempt_idx, model_raw) in candidate_models.iter().enumerate() {
+            let model_id = model_raw.strip_prefix("models/").unwrap_or(model_raw);
+            let url = format!(
+                "{}/v1beta/models/{}:generateContent",
+                base_url.trim_end_matches('/'),
+                model_id
+            );
+            let body = serde_json::json!({
+                "systemInstruction": {
+                    "parts": [{
+                        "text": format!(
+                            "Today is {} (UTC+8). Always verify facts via Google Search before answering. Provide an accurate, concise factual synthesis with exact release dates, version numbers, and key details.",
+                            today
+                        )
+                    }]
+                },
+                "contents": [{
+                    "role": "user",
+                    "parts": [{ "text": query }]
+                }],
+                "tools": [{ "google_search": {} }],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "maxOutputTokens": 1024
+                }
+            });
+
+            let Ok(Ok(resp)) = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                self.client
+                    .post(&url)
+                    .header("x-goog-api-key", api_key)
+                    .header("Content-Type", "application/json")
+                    .json(&body)
+                    .send(),
+            )
+            .await
+            else {
+                return None;
+            };
+
+            let status = resp.status().as_u16();
+            if status == 429 {
+                cooldowns.write().insert(
+                    cooldown_key,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                );
+                return None;
+            }
+            if status == 401 || status == 403 {
+                cooldowns.write().insert(
+                    cooldown_key,
+                    std::time::Instant::now() + std::time::Duration::from_secs(300),
+                );
+                return None;
+            }
+            // 若首选轻量模型不支持 google_search 工具 (400/404),自动切 gemini-2.5-flash 重试一次
+            if (status == 400 || status == 404) && attempt_idx + 1 < candidate_models.len() {
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return None;
+            }
+
+            let Ok(json) = resp.json::<serde_json::Value>().await else {
+                return None;
+            };
+            let Some((answer, search_queries, citations)) = parse_gemini_grounding_response(&json)
+            else {
+                return None;
+            };
+
+            let mut seen = std::collections::HashSet::new();
+            let items: Vec<SearchItem> = citations
+                .into_iter()
+                .filter(|(_, u, _)| seen.insert(u.clone()))
+                .take(limit)
+                .map(|(title, url, snippet)| SearchItem {
+                    title,
+                    url,
+                    snippet,
+                    published: None,
+                    source: "gemini_grounding".to_string(),
+                    content_excerpt: None,
+                })
+                .collect();
+
+            return Some(((!answer.is_empty()).then_some(answer), search_queries, items));
+        }
+
+        None
     }
 
     async fn search_via_tavily(
@@ -3519,12 +3967,13 @@ impl SearchReachTool {
             .collect()
     }
 
-    /// 内置免 API Key 多源并发搜索引擎:
-    /// 并发聚合 Bing News RSS (带市场 Cookie 避免大陆 IP 302 跳首页) + Google News RSS + Bing Web RSS。
+    /// 内置免 API Key 多源并发搜索引擎 (带中英双语自动扩展 + 相关性多维重排):
+    /// 并发聚合 Bing News RSS + Google News RSS (中文 & 英文科技扩展流) + Bing Web RSS。
     async fn search_zero_key_multi(&self, query: &str, limit: usize) -> Vec<SearchItem> {
         let cleaned = clean_conversational_query(query);
         let q = if cleaned.is_empty() { query } else { &cleaned };
         let enc = percent_encode_query(q);
+        let expanded_en = expand_bilingual_tech_query(query);
 
         let bing_news_url = format!("https://www.bing.com/news/search?q={}&format=rss", enc);
         let bing_web_url = format!("https://www.bing.com/search?q={}&format=rss", enc);
@@ -3534,7 +3983,31 @@ impl SearchReachTool {
             enc
         );
 
-        let (mut bing_news, google_news, bing_web, cn_bing_web) = tokio::join!(
+        let en_fut = async {
+            let Some(ref en_q) = expanded_en else {
+                return Vec::new();
+            };
+            let en_enc = percent_encode_query(en_q);
+            let en_bing_news =
+                format!("https://www.bing.com/news/search?q={}&format=rss", en_enc);
+            let en_google_news = format!(
+                "https://news.google.com/rss/search?q={}&hl=en-US&gl=US&ceid=US:en",
+                en_enc
+            );
+            let (mut a, b) = tokio::join!(
+                self.fetch_rss_search_source(
+                    &en_bing_news,
+                    Some("_EDGE_S=mkt=en-us"),
+                    "bing_news_en",
+                    5_000,
+                ),
+                self.fetch_rss_search_source(&en_google_news, None, "google_news_en", 3_500),
+            );
+            a.extend(b);
+            a
+        };
+
+        let (bing_news, google_news, bing_web, cn_bing_web, en_extra) = tokio::join!(
             self.fetch_rss_search_source(
                 &bing_news_url,
                 Some("_EDGE_S=mkt=en-us"),
@@ -3549,17 +4022,20 @@ impl SearchReachTool {
                 5_000,
             ),
             self.fetch_rss_search_source(&cn_bing_web_url, None, "cn_bing_web", 5_000),
+            en_fut,
         );
 
-        let mut merged = Vec::new();
+        let mut deduped: Vec<(usize, SearchItem)> = Vec::new();
         let mut seen_urls = std::collections::HashSet::new();
         let mut seen_titles = std::collections::HashSet::new();
 
-        for item in bing_news
-            .drain(..)
+        for (orig_idx, item) in en_extra
+            .into_iter()
+            .chain(bing_news)
             .chain(google_news)
             .chain(cn_bing_web)
             .chain(bing_web)
+            .enumerate()
         {
             let norm_url = item.url.trim_end_matches('/').to_ascii_lowercase();
             let norm_title = item.title.to_lowercase();
@@ -3568,12 +4044,35 @@ impl SearchReachTool {
             }
             seen_urls.insert(norm_url);
             seen_titles.insert(norm_title);
-            merged.push(item);
-            if merged.len() >= limit {
-                break;
-            }
+            deduped.push((orig_idx, item));
         }
-        merged
+
+        // 按查询词相关性 + 版本号精确命中 + 原文可抓取性重排,同分保留原始引擎排名
+        deduped.sort_by(|(idx_a, a), (idx_b, b)| {
+            let sa = score_search_item(
+                q,
+                expanded_en.as_deref(),
+                &a.title,
+                &a.snippet,
+                &a.url,
+                a.published.as_deref(),
+            );
+            let sb = score_search_item(
+                q,
+                expanded_en.as_deref(),
+                &b.title,
+                &b.snippet,
+                &b.url,
+                b.published.as_deref(),
+            );
+            sb.cmp(&sa).then_with(|| idx_a.cmp(idx_b))
+        });
+
+        deduped
+            .into_iter()
+            .take(limit)
+            .map(|(_, item)| item)
+            .collect()
     }
 }
 
@@ -3651,6 +4150,7 @@ impl Tool for SearchReachTool {
         let category = params.get("category").and_then(|v| v.as_str());
 
         let mut direct_answer: Option<String> = None;
+        let mut grounding_queries: Vec<String> = Vec::new();
         let mut backend_used = "builtin_multi_rss";
         let mut items: Vec<SearchItem> = Vec::new();
 
@@ -3661,7 +4161,7 @@ impl Tool for SearchReachTool {
                 backend_used = "tavily";
             }
         }
-        if items.is_empty() {
+        if items.is_empty() && direct_answer.is_none() {
             if let Some(key) = self.brave_key() {
                 if let Some(res) = self.search_via_brave(&key, query, num_results).await {
                     items = res;
@@ -3669,7 +4169,7 @@ impl Tool for SearchReachTool {
                 }
             }
         }
-        if items.is_empty() {
+        if items.is_empty() && direct_answer.is_none() {
             if let Some(key) = self.exa_key() {
                 if let Some(res) = self.search_via_exa(&key, query, category, num_results).await {
                     items = res;
@@ -3677,7 +4177,7 @@ impl Tool for SearchReachTool {
                 }
             }
         }
-        if items.is_empty() {
+        if items.is_empty() && direct_answer.is_none() {
             if let Some(base) = self.searxng_base() {
                 if let Some(res) = self.search_via_searxng(&base, query, num_results).await {
                     items = res;
@@ -3685,19 +4185,38 @@ impl Tool for SearchReachTool {
                 }
             }
         }
-        if items.is_empty() {
+        // Google Gemini 原生服务端 Search Grounding: 复用 Gemini 凭据直连 Google 搜索索引,
+        // 即使主推理循环降级到 NVIDIA Nemotron 也能享受 Google 原生 AI 检索与引用核验!
+        if items.is_empty() && direct_answer.is_none() {
+            if let Some((g_key, g_base, g_model)) = self.gemini_grounding_credentials() {
+                if let Some((ans, queries, grounded_items)) = self
+                    .search_via_gemini_grounding(&g_key, &g_base, &g_model, query, num_results)
+                    .await
+                {
+                    direct_answer = ans;
+                    grounding_queries = queries;
+                    items = grounded_items;
+                    backend_used = "gemini_google_grounding";
+                }
+            }
+        }
+        if items.is_empty() && direct_answer.is_none() {
             items = self.search_zero_key_multi(query, num_results).await;
             backend_used = "builtin_multi_rss";
+        } else if backend_used == "gemini_google_grounding" && items.is_empty() {
+            // 若 Grounding 给出了核验结论但未附带 chunk 链接,补充多源 RSS 直达链接供阅读溯源
+            items = self.search_zero_key_multi(query, num_results.min(4)).await;
         }
 
-        // 对前 2 条带直接原文链接的结果并发抓取正文摘录,让模型一轮调用即可拿到权威细节
-        if include_content && !items.is_empty() {
+        // 对前 2 条带直接原文链接的结果并发抓取正文摘录 (若已有 Grounding 综述则跳过额外抓取以显著降低延迟)
+        if include_content && direct_answer.is_none() && !items.is_empty() {
             let enrich_indices: Vec<usize> = items
                 .iter()
                 .enumerate()
                 .filter(|(_, it)| {
                     it.content_excerpt.is_none()
                         && !it.url.contains("news.google.com/rss/articles")
+                        && !it.url.contains("vertexaisearch.cloud.google.com")
                         && validate_public_http_url(&it.url).is_ok()
                 })
                 .take(2)
@@ -3720,14 +4239,18 @@ impl Tool for SearchReachTool {
             }
         }
 
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "success": true,
             "query": query,
             "backend": backend_used,
             "answer": direct_answer,
             "count": items.len(),
             "results": items,
-        }))
+        });
+        if !grounding_queries.is_empty() {
+            out["web_search_queries"] = serde_json::json!(grounding_queries);
+        }
+        Ok(out)
     }
 }
 
@@ -4062,6 +4585,124 @@ fn test_foshan_geocode_ranking_prefers_prefecture_city_over_village() {
     assert!(rank_geocode_candidate(&city, None) > rank_geocode_candidate(&village, None));
     assert!(rank_geocode_candidate(&city, Some("广东")) > rank_geocode_candidate(&village, Some("广东")));
     assert_eq!(wmo_weather_desc_zh(3), "阴");
+}
+
+#[test]
+fn test_bilingual_tech_query_expansion_and_reranking() {
+    assert_eq!(
+        expand_bilingual_tech_query("查gpt 6.3是否已经发布"),
+        Some("gpt 6.3 release".to_string())
+    );
+    assert_eq!(
+        expand_bilingual_tech_query("Claude 4.5 评测"),
+        Some("Claude 4.5 benchmark".to_string())
+    );
+    assert_eq!(expand_bilingual_tech_query("佛山最近天气如何"), None);
+    assert_eq!(expand_bilingual_tech_query("OpenAI GPT 6.3 release"), None);
+
+    let exact_hit = score_search_item(
+        "gpt 6.3 发布 release",
+        Some("gpt 6.3 release"),
+        "OpenAI releases GPT-6.3 Astra with native audio-video reasoning",
+        "OpenAI officially launched GPT-6.3 Astra on December 11, 2026 with persistent mode.",
+        "https://techcrunch.com/2026/12/11/openai-gpt-6-3-astra",
+        Some("2026-12-11T18:00:00Z"),
+    );
+    let stale_hit = score_search_item(
+        "gpt 6.3 发布 release",
+        Some("gpt 6.3 release"),
+        "A look back at GPT-5 capabilities",
+        "General overview of older OpenAI models.",
+        "https://news.google.com/rss/articles/CBMi123",
+        None,
+    );
+    assert!(
+        exact_hit > stale_hit + 80,
+        "exact version match ({}) should score far above generic hit ({})",
+        exact_hit,
+        stale_hit
+    );
+}
+
+#[tokio::test]
+async fn test_gemini_grounding_parser_and_mock_server() {
+    use crate::Tool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let sample = serde_json::json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    { "thought": true, "text": "internal search reasoning" },
+                    { "text": "OpenAI released GPT-6.3 Astra on December 11, 2026." }
+                ]
+            },
+            "groundingMetadata": {
+                "webSearchQueries": ["OpenAI GPT 6.3 release date", "GPT-6.3 Astra"],
+                "groundingChunks": [
+                    { "web": { "uri": "https://openai.com/index/gpt-6-3", "title": "Introducing GPT-6.3 Astra" } },
+                    { "web": { "uri": "https://www.theverge.com/openai-gpt-6-3", "title": "OpenAI launches GPT-6.3" } }
+                ],
+                "groundingSupports": [
+                    {
+                        "segment": { "text": "OpenAI released GPT-6.3 Astra on December 11, 2026." },
+                        "groundingChunkIndices": [0, 1]
+                    }
+                ]
+            }
+        }]
+    });
+
+    let (ans, queries, citations) =
+        parse_gemini_grounding_response(&sample).expect("should parse grounding response");
+    assert_eq!(ans, "OpenAI released GPT-6.3 Astra on December 11, 2026.");
+    assert!(!ans.contains("internal search reasoning"));
+    assert_eq!(queries.len(), 2);
+    assert_eq!(citations.len(), 2);
+    assert_eq!(citations[0].0, "Introducing GPT-6.3 Astra");
+    assert!(citations[0].2.contains("December 11, 2026"));
+
+    // 启动本地单次 HTTP 桩验证 SearchReachTool -> gemini_google_grounding 全链路
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body_str = sample.to_string();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cfg = ReachConfig {
+        gemini_api_key: Some("test-grounding-key".to_string()),
+        gemini_base_url: Some(format!("http://{}/v1beta/openai", addr)),
+        gemini_grounding_model: Some("gemini-4-hydrogen".to_string()),
+        ..ReachConfig::default()
+    };
+    let tool = SearchReachTool::new(cfg);
+    let out = tool
+        .execute(serde_json::json!({
+            "query": "查gpt 6.3是否已经发布",
+            "include_content": false
+        }))
+        .await
+        .expect("grounded search should succeed");
+
+    assert_eq!(out["backend"], "gemini_google_grounding");
+    assert!(out["answer"]
+        .as_str()
+        .unwrap()
+        .contains("GPT-6.3 Astra"));
+    assert_eq!(out["count"], 2);
+    assert_eq!(out["results"][0]["source"], "gemini_grounding");
+    assert_eq!(out["web_search_queries"][0], "OpenAI GPT 6.3 release date");
 }
 
 #[tokio::test]

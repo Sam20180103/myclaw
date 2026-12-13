@@ -64,6 +64,82 @@ pub trait MemoryProvider: Send + Sync {
     fn memory_usage(&self) -> (usize, usize);
     /// 从持久化介质加载 (启动时调用一次)。
     fn load_memory(&self) -> Result<(), MemoryError>;
+
+    /// 按关键词检索持久记忆条目 (支持中英文分词相关性排序,默认基于 `get_entries()` 实现以保持向后兼容)。
+    fn search_entries(&self, query: &str, limit: usize) -> Vec<MemoryEntry> {
+        let q_trim = query.trim().to_lowercase();
+        if q_trim.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let tokens = extract_memory_query_tokens(&q_trim);
+        let mut scored: Vec<(usize, i64, MemoryEntry)> = self
+            .get_entries()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let lower = entry.content.to_lowercase();
+                let mut score: i64 = 0;
+                if lower.contains(&q_trim) {
+                    score += 50;
+                }
+                for tok in &tokens {
+                    if lower.contains(tok) {
+                        score += if tok.chars().count() >= 2 { 20 } else { 8 };
+                    }
+                }
+                (score > 0).then_some((idx, score, entry))
+            })
+            .collect();
+        scored.sort_by(|(ia, sa, ea), (ib, sb, eb)| {
+            sb.cmp(sa)
+                .then_with(|| eb.updated_at.cmp(&ea.updated_at))
+                .then_with(|| ia.cmp(ib))
+        });
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, entry)| entry)
+            .collect()
+    }
+}
+
+fn extract_memory_query_tokens(lower_query: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            out.push(buf.clone());
+            buf.clear();
+        }
+    };
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut Vec<String>| {
+        if buf.len() == 1 {
+            out.push(buf[0].to_string());
+        } else if buf.len() >= 2 {
+            for w in buf.windows(2) {
+                out.push(w.iter().collect());
+            }
+        }
+        buf.clear();
+    };
+    for ch in lower_query.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            flush_cjk(&mut cjk, &mut tokens);
+            ascii.push(ch);
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            flush_ascii(&mut ascii, &mut tokens);
+            cjk.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut tokens);
+            flush_cjk(&mut cjk, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii, &mut tokens);
+    flush_cjk(&mut cjk, &mut tokens);
+    tokens.sort();
+    tokens.dedup();
+    tokens
 }
 
 /// 记忆管理器 — 管理 Agent 的持久记忆 (MEMORY.md)
@@ -485,5 +561,24 @@ mod tests {
         let result = MemoryScanner::scan("User prefers Python over JavaScript");
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), "User prefers Python over JavaScript");
+    }
+
+    #[test]
+    fn test_memory_search_entries_bilingual() {
+        let temp_dir = std::env::temp_dir().join(format!("rustclaw_mem_{}", uuid::Uuid::new_v4()));
+        let manager = MemoryManager::new(temp_dir.join("MEMORY.md"), 2200, 1375);
+        manager.add_entry("用户常驻广东佛山顺德，关注本地天气预警").unwrap();
+        manager.add_entry("主力开发语言为 Rust 与 Tokio 异步生态").unwrap();
+        manager.add_entry("节点 100.64.0.10 通过 Tailscale Exit Node 出网").unwrap();
+
+        let hits = manager.search_entries("佛山天气", 5);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].content.contains("佛山顺德"));
+
+        let hits_en = manager.search_entries("Tailscale 0.10", 5);
+        assert_eq!(hits_en.len(), 1);
+        assert!(hits_en[0].content.contains("100.64.0.10"));
+
+        std::fs::remove_dir_all(&temp_dir).ok();
     }
 }

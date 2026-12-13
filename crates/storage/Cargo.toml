@@ -11,5 +11,6 @@ rustclaw-protocol = { path = "../protocol" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 uuid = { workspace = true }
 chrono = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
