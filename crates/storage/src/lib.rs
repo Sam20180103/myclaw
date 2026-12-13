@@ -364,7 +364,7 @@ mod tests {
                 Message {
                     role: Role::Assistant,
                     content: Content::tool_use(
-                        vec![ToolCallSpec { id: "c1".into(), name: "xhs_reach".into(), arguments: serde_json::json!({"action":"hot"}) }],
+                        vec![ToolCallSpec { thought_signature: None, id: "c1".into(), name: "xhs_reach".into(), arguments: serde_json::json!({"action":"hot"}) }],
                         Some("let me check".into()),
                     ),
                 },
