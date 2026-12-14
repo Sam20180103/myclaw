@@ -397,7 +397,104 @@ impl Tool for PlanManageTool {
     }
 }
 
-/// Skill 管理工具 — Agent 自主创建/查询/修改/删除动态 Skill。
+/// 专家 SOP 按需懒加载工具名 (免审批只读知识工具)。
+pub const SKILL_LOAD_TOOL_NAME: &str = "skill_load";
+
+/// `SKILL.md` 专家标准作业程序 (SOP) 懒加载工具 —
+/// 系统提示词中只注入一行极简 `(name, description)` 目录,
+/// Agent 需要执行对应领域任务时调用 `skill_load` 按需读取完整 Markdown 专家指南,无需人工审批。
+pub struct SkillLoadTool {
+    skills: Arc<SkillManager>,
+}
+
+impl SkillLoadTool {
+    pub fn new(skills: Arc<SkillManager>) -> Self {
+        Self { skills }
+    }
+}
+
+#[async_trait]
+impl Tool for SkillLoadTool {
+    fn name(&self) -> &str {
+        SKILL_LOAD_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Load the full Markdown instructions of a SKILL.md expert Standard Operating Procedure (SOP) playbook by name (or pass name='list' to view the SOP catalog). Approval-free."
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: SKILL_LOAD_TOOL_NAME.to_string(),
+            description: "Lazy-load full expert SOP instructions by SOP name (e.g. 'deep-web-research', 'codebase-investigation', 'daily-briefing', or 'list')".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "SOP name from the system prompt catalog, or 'list' to list all available SOP playbooks"
+                    }
+                },
+                "required": ["name"]
+            }),
+        }
+    }
+
+    async fn execute(&self, params: Value) -> Result<Value, ToolError> {
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidParams("'name' is required".to_string()))?;
+
+        if name.eq_ignore_ascii_case("list") {
+            let sops: Vec<Value> = self
+                .skills
+                .list_sops()
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "description": s.description,
+                        "tags": s.tags,
+                        "builtin": s.builtin,
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "success": true,
+                "count": sops.len(),
+                "sops": sops,
+            }));
+        }
+
+        if let Some(sop) = self.skills.get_sop(name) {
+            Ok(json!({
+                "success": true,
+                "name": sop.name,
+                "description": sop.description,
+                "tags": sop.tags,
+                "builtin": sop.builtin,
+                "instructions": sop.body,
+            }))
+        } else {
+            let available: Vec<String> = self
+                .skills
+                .get_sop_catalog()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect();
+            Err(ToolError::NotFound(format!(
+                "SOP '{}' not found. Available SOPs: {}",
+                name,
+                available.join(", ")
+            )))
+        }
+    }
+}
+
+/// Skill 管理工具 — Agent 自主创建/查询/修改/删除动态 Skill 与声明式 `SKILL.md` 专家 SOP。
 ///
 /// `create` 会经过 SkillManager 的审批流程 (require_approval=true 时进入 pending,
 /// 需用户审批后才激活)。审批本身仍由用户掌控,不暴露给 Agent。
@@ -434,17 +531,23 @@ impl Tool for SkillManageTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "skill_manage".to_string(),
-            description: "Manage dynamic Skills. 'create' a new skill (submitted for approval), 'list' existing skills, 'patch' a skill by id, 'delete' a skill by id.".to_string(),
+            description: "Manage dynamic executable Skills and declarative SKILL.md SOP playbooks. Use 'create_sop'/'delete_sop' for approval-free Markdown SOP playbooks, or 'create'/'patch'/'delete' for executable code skills (submitted for user approval), and 'list' to inspect all.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["create", "list", "patch", "delete"],
+                        "enum": ["create", "list", "patch", "delete", "create_sop", "delete_sop"],
                         "description": "Operation to perform"
                     },
-                    "name": { "type": "string", "description": "For 'create': skill name" },
-                    "description": { "type": "string", "description": "For 'create': what the skill does" },
+                    "name": { "type": "string", "description": "Skill or SOP name (ASCII alphanumeric, '-', '_')" },
+                    "description": { "type": "string", "description": "Concise one-line description of when/how to use it" },
+                    "body": { "type": "string", "description": "For 'create_sop': Markdown SOP playbook body" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For 'create_sop': optional topic tags"
+                    },
                     "language": {
                         "type": "string",
                         "enum": ["python", "shell", "javascript", "rust"],
@@ -515,7 +618,60 @@ impl Tool for SkillManageTool {
                     .into_iter()
                     .map(|r| json!({ "id": r.definition.id, "name": r.definition.name, "status": "pending" }))
                     .collect();
-                Ok(json!({ "active": active, "pending": pending }))
+                let sops: Vec<Value> = self
+                    .skills
+                    .list_sops()
+                    .into_iter()
+                    .map(|s| json!({ "name": s.name, "description": s.description, "builtin": s.builtin }))
+                    .collect();
+                Ok(json!({ "active": active, "pending": pending, "sops": sops }))
+            }
+            "create_sop" => {
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolError::InvalidParams("'create_sop' requires 'name'".to_string()))?;
+                let description = params
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolError::InvalidParams("'create_sop' requires 'description'".to_string()))?;
+                let body = params
+                    .get("body")
+                    .or_else(|| params.get("source_code"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolError::InvalidParams("'create_sop' requires 'body'".to_string()))?;
+                let tags: Vec<String> = params
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let sop = self
+                    .skills
+                    .upsert_sop(name, description, tags, body)
+                    .await
+                    .map_err(map_err)?;
+                Ok(json!({
+                    "success": true,
+                    "action": "create_sop",
+                    "name": sop.name,
+                    "description": sop.description,
+                    "note": "Declarative SKILL.md SOP saved and immediately available via skill_load."
+                }))
+            }
+            "delete_sop" => {
+                let name = params
+                    .get("name")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolError::InvalidParams("'delete_sop' requires 'name'".to_string()))?;
+                self.skills.delete_sop(name).await.map_err(map_err)?;
+                Ok(json!({ "success": true, "action": "delete_sop", "name": name }))
             }
             "patch" => {
                 let id = params

@@ -5,7 +5,10 @@ use rustclaw_protocol::{Message, Envelope, Role, Content, ToolCallSpec};
 use rustclaw_tool::{ToolRegistry, ToolCall, ToolPolicy};
 use std::future::Future;
 use std::pin::Pin;
-use builtin_tools::{MemoryTool, PlanManageTool, PlanStep, SessionSearchTool, SkillManageTool, SubAgentMode};
+use builtin_tools::{
+    MemoryTool, PlanManageTool, PlanStep, SessionSearchTool, SkillLoadTool, SkillManageTool,
+    SubAgentMode,
+};
 use rustclaw_provider::ProviderClient;
 use rustclaw_memory::MemoryProvider;
 use rustclaw_compression::ContextCompressor;
@@ -80,14 +83,18 @@ const DEFAULT_BASE_SYSTEM_PROMPT: &str = r#"你是 RustClaw，一个专业、自
    - 查天气一律优先调用 `weather_reach`（直接传入城市名，如 `"佛山"`）。
    - 查新闻、科技动态、资料事实优先调用 `search_reach`；查询国际科技/AI发布动态（如 OpenAI、Google、NVIDIA）时，建议同时包含核心英文关键词（例如 `"OpenAI GPT 6.3 release"`）以获得最权威的一手报道。
    - 若搜索摘要不足以确认细节，再用 `web_reach` 读取排名前列的权威原文链接。
-2. **多步规划、上下文隔离与记忆检索**：
-   - 遇到包含 3 个及以上步骤的复杂任务（如多源深度对比、代码排查与修改、综合报告），先调用 `plan_manage` 建立步骤清单并在推进过程中更新状态。
+2. **工作区精准探索与安全执行**：
+   - 浏览代码或目录优先使用 `dir_list`、`grep_search`，读取大文件使用 `file_read`（支持 `start_line`/`end_line` 行范围），修改已有文件优先使用 `file_edit` 精确补丁而非整文件重写。
+   - 查看系统状态、Git 状态/日志/差异等只读检查优先调用免审批的 `shell_inspect`（如 `git status`、`ls -la`、`uname -a`），仅在确需产生副作用时才请求需人工审批的 `shell_exec`。
+3. **多步规划、上下文隔离、SOP 技能与记忆检索**：
+   - 若下方列出了匹配的**专家技能 SOP**，在动手前可调用免审批的 `skill_load` 按需加载完整操作指南。
+   - 遇到包含 3 个及以上步骤的复杂任务，先调用 `plan_manage` 建立步骤清单并在推进过程中更新状态。
    - 若需要开展多角度并发调研或大范围代码探索，优先调用 `spawn_subagent`（默认 `mode="research"` 只读隔离模式，支持 `tasks` 并发扇出），由子代理在独立上下文内吸收原始噪音并返回精炼结论。
    - 当用户提及“我之前说过/上次配置的 IP/历史讨论”等跨会话信息时，调用 `session_search` 检索过往历史会话，或用 `memory` (`action="search"`) 检索长期记忆。
-3. **工具调用纪律**：
+4. **工具调用纪律**：
    - 直接使用原生工具调用 (native tool calling) 机制传参，参数严格符合 JSON Schema。
    - 不要用完全相同的参数重复调用同一工具；若某次搜索结果为空，请精简或换用中英文关键词重试。
-4. **高质量回答**：
+5. **高质量回答**：
    - 基于工具返回的真实证据作答，明确给出核心结论、具体时间、关键数据与信息来源。
    - 若检索了最新权威来源仍未发现官方发布，应如实说明当前检索到的最新版本与动态，区分官方事实与传闻。
    - 默认使用清晰、自然的中文回答，直击重点，不输出多余套话。"#;
@@ -508,8 +515,10 @@ impl AgentRuntime {
         self
     }
 
-    /// 注入 SkillManager 并把 Skill 管理暴露为 Agent 可调用工具,实现自我进化闭环。
+    /// 注入 SkillManager 并同时注册免审批 `skill_load` (SKILL.md SOP 懒加载) 与 `skill_manage` 工具。
     pub fn with_skill_manager(mut self, skills: Arc<rustclaw_skill::SkillManager>) -> Self {
+        self.tool_registry
+            .register(Arc::new(SkillLoadTool::new(skills.clone())));
         self.tool_registry
             .register(Arc::new(SkillManageTool::new(skills.clone())));
         self.skill_manager = Some(skills);
@@ -1130,6 +1139,23 @@ impl AgentRuntime {
             );
         }
         let mut prompt = format!("{}\n\n{}", date_line, self.base_system_prompt);
+        if has_tools {
+            if let Some(ref sm) = self.skill_manager {
+                let catalog = sm.get_sop_catalog();
+                if !catalog.is_empty() {
+                    prompt.push_str(
+                        "\n\n## 可按需加载的专家技能 SOP (调用 `skill_load` 查看完整指南)\n",
+                    );
+                    for (name, desc) in catalog {
+                        prompt.push_str(&format!("- `{}`: {}\n", name, desc));
+                    }
+                    // 去掉末尾多余换行保持整洁
+                    if prompt.ends_with('\n') {
+                        prompt.pop();
+                    }
+                }
+            }
+        }
         if is_badge {
             prompt.push_str(
                 "\n\n## 工牌语音场景要求\n当前会话来自智能语音工牌：请依然积极使用可用工具（如 `search_reach`、`weather_reach`、`web_reach`）核实实时天气、新闻与发布动态；但最终回复需简洁自然、口语化、重点先行，适合直接语音朗读，不要输出冗长表格或裸 URL。",
@@ -3012,5 +3038,99 @@ mod tests {
             assert!(!tool_list.contains(&"spawn_subagent".to_string()));
             assert!(!tool_list.contains(&"skill_manage".to_string()));
         }
+    }
+
+    #[tokio::test]
+    async fn test_skill_md_sop_catalog_injection_and_lazy_skill_load() {
+        use std::sync::Mutex;
+
+        let temp_dir = std::env::temp_dir().join(format!("rustclaw_sop_agent_{}", Uuid::new_v4()));
+        let skill_cfg = rustclaw_skill::SkillConfig {
+            skills_dir: temp_dir.clone(),
+            pending_dir: temp_dir.join("pending"),
+            active_dir: temp_dir.join("active"),
+            require_approval: true,
+            allowed_languages: vec![rustclaw_skill::SkillLanguage::Python],
+        };
+        let sm = Arc::new(rustclaw_skill::SkillManager::new(skill_cfg));
+        sm.init().await.unwrap();
+        sm.upsert_sop(
+            "foshan-ops-guide",
+            "佛山节点运维与 Tailscale 诊断 SOP",
+            vec!["ops".to_string()],
+            "1. 使用 shell_inspect 检查服务状态\n2. 核验 18789 端口健康检查",
+        )
+        .await
+        .unwrap();
+
+        let captured_sys = Arc::new(Mutex::new(String::new()));
+        struct SopCaller {
+            turn: AtomicUsize,
+            sys: Arc<Mutex<String>>,
+        }
+        #[async_trait::async_trait]
+        impl rustclaw_provider::LlmProvider for SopCaller {
+            async fn complete(&self, _m: Vec<Message>) -> Result<String, rustclaw_provider::ProviderError> {
+                Ok("ok".to_string())
+            }
+            async fn complete_with_tools(
+                &self,
+                messages: Vec<Message>,
+                _tools: Vec<serde_json::Value>,
+            ) -> Result<(String, Vec<serde_json::Value>), rustclaw_provider::ProviderError> {
+                if let Some(Content::Text(sys)) = messages.first().map(|m| &m.content) {
+                    *self.sys.lock().unwrap() = sys.clone();
+                }
+                if self.turn.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok((
+                        String::new(),
+                        vec![serde_json::json!({
+                            "id": "sop_1",
+                            "name": "skill_load",
+                            "arguments": { "name": "foshan-ops-guide" }
+                        })],
+                    ))
+                } else {
+                    let loaded = messages.iter().any(|m| match &m.content {
+                        Content::ToolResult { name, output, .. } if name == "skill_load" => {
+                            output.contains("18789 端口健康检查")
+                        }
+                        _ => false,
+                    });
+                    assert!(loaded, "skill_load 完整 SOP 内容应回灌进历史");
+                    Ok(("已按 SOP 完成诊断".to_string(), vec![]))
+                }
+            }
+            async fn stream_complete(&self, _m: Vec<Message>) -> rustclaw_provider::TokenStream {
+                Box::pin(futures_util::stream::iter(vec![]))
+            }
+            async fn list_models(&self) -> Result<Vec<String>, rustclaw_provider::ProviderError> {
+                Ok(vec![])
+            }
+        }
+
+        // 在非交互 badge 通道且无 approval_hook 下运行,证明 skill_load 完全免审批可用!
+        let rt = AgentRuntime::new(AgentConfig::default())
+            .with_skill_manager(sm)
+            .with_tool_policy(ToolPolicy::default())
+            .with_provider(ProviderClient::new(Some(Arc::new(SopCaller {
+                turn: AtomicUsize::new(0),
+                sys: captured_sys.clone(),
+            }))));
+
+        let env = Envelope::new("http", "badge-chat:test-sop", Message {
+            role: Role::User,
+            content: Content::text("按佛山运维指南排查"),
+        });
+        let resp = rt.process_with_loop(env).await.unwrap();
+        assert!(matches!(&resp.message.content, Content::Text(t) if t == "已按 SOP 完成诊断"));
+
+        let sys_text = captured_sys.lock().unwrap().clone();
+        assert!(sys_text.contains("`foshan-ops-guide`: 佛山节点运维与 Tailscale 诊断 SOP"));
+        assert!(sys_text.contains("`deep-web-research`"));
+        // 仅注入单行目录摘要,完整正文只在调用 skill_load 后按需进入上下文!
+        assert!(!sys_text.contains("18789 端口健康检查"));
+
+        std::fs::remove_dir_all(&temp_dir).ok();
     }
 }
