@@ -1,4 +1,6 @@
 pub mod skill_tool;
+pub mod sop;
+pub use sop::*;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -75,6 +77,7 @@ pub struct SkillManager {
     config: SkillConfig,
     pending_skills: Arc<RwLock<HashMap<String, SkillRecord>>>,
     active_skills: Arc<RwLock<HashMap<String, SkillRecord>>>,
+    sop_skills: Arc<RwLock<HashMap<String, SopSkill>>>,
     approval_tx: Option<mpsc::Sender<SkillApprovalRequest>>,
     /// X-3: 工具注册表 —— 已批准的 Shell/Python 技能注册进去后才真正可被 Agent 调用。
     /// 用 RwLock 是因为注册表要等 `AgentRuntime` 建好之后才能注入。
@@ -149,10 +152,16 @@ pub enum SkillError {
 
 impl SkillManager {
     pub fn new(config: SkillConfig) -> Self {
+        let mut initial_sops = HashMap::with_capacity(16);
+        for sop in sop::builtin_sops() {
+            initial_sops.insert(sop.name.clone(), sop);
+        }
+
         Self {
             config: config.clone(),
             pending_skills: Arc::new(RwLock::new(HashMap::with_capacity(8))),
             active_skills: Arc::new(RwLock::new(HashMap::with_capacity(32))),
+            sop_skills: Arc::new(RwLock::new(initial_sops)),
             tool_registry: RwLock::new(None),
             approval_tx: None,
         }
@@ -173,8 +182,12 @@ impl SkillManager {
         tokio::fs::create_dir_all(&self.config.active_dir)
             .await
             .map_err(|e| SkillError::IoError(e.to_string()))?;
+        tokio::fs::create_dir_all(self.sop_dir())
+            .await
+            .map_err(|e| SkillError::IoError(e.to_string()))?;
         
         self.load_existing_skills().await?;
+        self.load_existing_sops().await?;
 
         // X-3: 重启后把盘上的已批准技能重新注册为可调用工具
         let registered = self.register_active_skill_tools();
@@ -688,6 +701,7 @@ fn validate_language_syntax(&self, language: &SkillLanguage, source_code: &str) 
         self.active_skills.write().clear();
         
         self.load_existing_skills().await?;
+        self.load_existing_sops().await?;
         
         let after_count = self.active_skills.read().len();
         
@@ -708,6 +722,216 @@ fn validate_language_syntax(&self, language: &SkillLanguage, source_code: &str) 
             pending: self.pending_skills.read().len(),
             active: self.active_skills.read().len(),
         }
+    }
+
+    fn sop_dir(&self) -> PathBuf {
+        self.config.skills_dir.join("sop")
+    }
+
+    async fn load_existing_sops(&self) -> Result<(), SkillError> {
+        let mut merged: HashMap<String, SopSkill> = HashMap::with_capacity(16);
+        for builtin in sop::builtin_sops() {
+            merged.insert(builtin.name.clone(), builtin);
+        }
+
+        let mut candidates: Vec<(PathBuf, Option<String>)> = Vec::new();
+
+        if self.config.skills_dir.exists() {
+            let mut entries = tokio::fs::read_dir(&self.config.skills_dir)
+                .await
+                .map_err(|e| SkillError::IoError(e.to_string()))?;
+            let mut dir_candidates = Vec::new();
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(|e| SkillError::IoError(e.to_string()))?
+            {
+                let path = entry.path();
+                if path == self.config.pending_dir || path == self.config.active_dir {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(dir_name) = file_name.to_str() else {
+                    continue;
+                };
+                if matches!(dir_name, "pending" | "active" | "sop") {
+                    continue;
+                }
+                let is_dir = tokio::fs::metadata(&path)
+                    .await
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                if !is_dir {
+                    continue;
+                }
+                let skill_md = path.join("SKILL.md");
+                if tokio::fs::metadata(&skill_md)
+                    .await
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+                {
+                    dir_candidates.push((skill_md, Some(dir_name.to_string())));
+                }
+            }
+            dir_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            candidates.extend(dir_candidates);
+        }
+
+        let sop_dir = self.sop_dir();
+        if sop_dir.exists() {
+            let mut entries = tokio::fs::read_dir(&sop_dir)
+                .await
+                .map_err(|e| SkillError::IoError(e.to_string()))?;
+            let mut subdir_candidates = Vec::new();
+            let mut file_candidates = Vec::new();
+
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(|e| SkillError::IoError(e.to_string()))?
+            {
+                let path = entry.path();
+                let Ok(meta) = tokio::fs::metadata(&path).await else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    let Some(dir_name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                        continue;
+                    };
+                    let skill_md = path.join("SKILL.md");
+                    if tokio::fs::metadata(&skill_md)
+                        .await
+                        .map(|m| m.is_file())
+                        .unwrap_or(false)
+                    {
+                        subdir_candidates.push((skill_md, Some(dir_name)));
+                    }
+                } else if meta.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("md"))
+                        .unwrap_or(false)
+                {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned);
+                    file_candidates.push((path, stem));
+                }
+            }
+            subdir_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            file_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            candidates.extend(subdir_candidates);
+            candidates.extend(file_candidates);
+        }
+
+        for (path, fallback_name) in candidates {
+            match tokio::fs::read_to_string(&path).await {
+                Ok(raw) => {
+                    match sop::parse_skill_md(&raw, fallback_name.as_deref(), Some(path.clone())) {
+                        Ok(sop_skill) => {
+                            merged.insert(sop_skill.name.clone(), sop_skill);
+                        }
+                        Err(err) => {
+                            warn!("Skipping invalid SOP file {:?}: {}", path, err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!("Failed reading SOP file {:?}: {}", path, err);
+                }
+            }
+        }
+
+        *self.sop_skills.write() = merged;
+        Ok(())
+    }
+
+    pub fn sop_count(&self) -> usize {
+        self.sop_skills.read().len()
+    }
+
+    pub fn list_sops(&self) -> Vec<SopSkill> {
+        let mut list: Vec<SopSkill> = self.sop_skills.read().values().cloned().collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    pub fn get_sop_catalog(&self) -> Vec<(String, String)> {
+        let mut catalog: Vec<(String, String)> = self
+            .sop_skills
+            .read()
+            .values()
+            .map(|s| (s.name.clone(), s.description.clone()))
+            .collect();
+        catalog.sort_by(|a, b| a.0.cmp(&b.0));
+        catalog
+    }
+
+    pub fn get_sop(&self, name: &str) -> Option<SopSkill> {
+        let sops = self.sop_skills.read();
+        if let Some(sop) = sops.get(name) {
+            return Some(sop.clone());
+        }
+        let mut matches: Vec<&SopSkill> = sops
+            .values()
+            .filter(|s| s.name.eq_ignore_ascii_case(name))
+            .collect();
+        matches.sort_by(|a, b| a.name.cmp(&b.name));
+        matches.first().copied().cloned()
+    }
+
+    pub async fn upsert_sop(
+        &self,
+        name: &str,
+        description: &str,
+        tags: Vec<String>,
+        body: &str,
+    ) -> Result<SopSkill, SkillError> {
+        let clean_name = name.trim();
+        sop::validate_sop_name(clean_name)?;
+
+        let sop_dir = self.sop_dir();
+        let file_path = sop_dir.join(format!("{}.md", clean_name));
+        let rendered = sop::render_skill_md(clean_name, description, &tags, body);
+        let sop_skill = sop::parse_skill_md(&rendered, Some(clean_name), Some(file_path.clone()))?;
+
+        tokio::fs::create_dir_all(&sop_dir)
+            .await
+            .map_err(|e| SkillError::IoError(e.to_string()))?;
+        tokio::fs::write(&file_path, &rendered)
+            .await
+            .map_err(|e| SkillError::IoError(e.to_string()))?;
+
+        self.sop_skills
+            .write()
+            .insert(sop_skill.name.clone(), sop_skill.clone());
+        Ok(sop_skill)
+    }
+
+    pub async fn delete_sop(&self, name: &str) -> Result<(), SkillError> {
+        let (key, path) = {
+            let sops = self.sop_skills.read();
+            if let Some(sop) = sops.get(name) {
+                (sop.name.clone(), sop.path.clone())
+            } else if let Some(sop) = sops.values().find(|s| s.name.eq_ignore_ascii_case(name)) {
+                (sop.name.clone(), sop.path.clone())
+            } else {
+                return Err(SkillError::NotFound(name.to_string()));
+            }
+        };
+
+        if let Some(path) = path {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(SkillError::IoError(e.to_string())),
+            }
+        }
+
+        self.sop_skills.write().remove(&key);
+        Ok(())
     }
 }
 
