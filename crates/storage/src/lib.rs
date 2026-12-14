@@ -85,6 +85,7 @@ fn build_fts_doc_from_messages(messages: &[Message]) -> String {
 /// 将自然语言查询编译为安全的 SQLite FTS5 `MATCH` 表达式:
 /// - 英文/数字词编译为前缀查询 `"gpt"*`
 /// - 连续中文片段编译为精确相邻短语查询 `"佛 山"`
+///
 /// 多词之间以 `OR` 组合并交由 FTS5 `bm25()` 将同时命中多词的会话排在最前!
 pub fn build_fts5_match_query(raw_query: &str) -> Option<(String, Vec<String>)> {
     let mut fts_clauses: Vec<String> = Vec::new();

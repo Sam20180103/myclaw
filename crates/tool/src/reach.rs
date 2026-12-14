@@ -3360,11 +3360,11 @@ pub fn score_search_item(
     score
 }
 
-/// 解析 Google Gemini `generateContent` + `google_search` Grounding 响应:
-/// 返回 `(grounded_answer, web_search_queries, Vec<(title, url, supporting_snippet)>)`。
-pub fn parse_gemini_grounding_response(
-    json: &serde_json::Value,
-) -> Option<(String, Vec<String>, Vec<(String, String, String)>)> {
+/// Grounding 响应解析结果: `(grounded_answer, web_search_queries, Vec<(title, url, supporting_snippet)>)`
+pub type GeminiGroundingParsed = (String, Vec<String>, Vec<(String, String, String)>);
+
+/// 解析 Google Gemini `generateContent` + `google_search` Grounding 响应。
+pub fn parse_gemini_grounding_response(json: &serde_json::Value) -> Option<GeminiGroundingParsed> {
     let candidate = json.pointer("/candidates/0")?;
     let mut answer_parts: Vec<&str> = Vec::new();
     if let Some(parts) = candidate.pointer("/content/parts").and_then(|v| v.as_array()) {
@@ -3663,10 +3663,7 @@ impl SearchReachTool {
             let Ok(json) = resp.json::<serde_json::Value>().await else {
                 return None;
             };
-            let Some((answer, search_queries, citations)) = parse_gemini_grounding_response(&json)
-            else {
-                return None;
-            };
+            let (answer, search_queries, citations) = parse_gemini_grounding_response(&json)?;
 
             let mut seen = std::collections::HashSet::new();
             let items: Vec<SearchItem> = citations
