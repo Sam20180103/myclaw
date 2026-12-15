@@ -1,8 +1,8 @@
 # RustClaw 开发任务进度
 
-> 版本: v0.54.0
-> 日期: 2026-08-14
-> 状态: Phase 22 完成 —— 实战上线加固 + 技能执行闭环 ✅
+> 版本: v0.56.0 (下一阶段演进蓝图: [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md))
+> 日期: 2026-12-15
+> 状态: Phase 24 完成 (v0.56.0) ✅ · Phase 25–29 对标 Google Antigravity 架构演进规划就绪
 
 ---
 
@@ -33,8 +33,44 @@
 | Phase 20 | 框架补齐 G1-G12 (工具治理/缓存/降级/门控/后端/记忆抽象/profile/定时/子Agent/导出/Responses) | 3周 | ✅ 完成 |
 | Phase 21 | 实战上线加固 P0-P2 (压缩配对/幂等/取消/预算/可观测/按人授权) | 1周 | ✅ 完成 |
 | Phase 22 | 技能执行闭环 (Shell/Python 可调用) | 2天 | ✅ 完成 |
+| Phase 23 | 原生 Gemini Provider + `thought_signature` 跨厂商兼容 + 冷却熔断器 + 会议端点 | 3天 | ✅ 完成 |
+| Phase 24 | 正交工作区原语 + 零配置级联联网检索 + `SKILL.md` 专家 SOP 懒加载 + `plan_manage`/只读子代理扇出/FTS5 召回 | 1周 | ✅ 完成 |
+| Phase 25 | **[Antigravity A1+A7]** 通用 `mcp_config` (`stdio`/Streamable HTTP) + Eager/Lazy Schema 按需加载 + 双轨无损轨迹与 `artifacts/` 目录 | 1-2周 | 📋 规划 |
+| Phase 26 | **[Antigravity A2+A3]** 工作区 5 层定制发现 (`Rules` + 目录型 `SKILL.md` + `Plugin`) + Lifecycle Hooks (`PreToolUse`/`PostToolUse`/`Stop`) | 1-2周 | 📋 规划 |
+| Phase 27 | **[Antigravity A4]** 响应式异步任务总线 (`WaitMsBeforeAsync` + `TaskManager` + 动态 `schedule` + Reactive Inbox 唤醒) | 1-2周 | 📋 规划 |
+| Phase 28 | **[Antigravity A6]** 多通道结构化追问 `ask_question` (飞书卡片/微信序号菜单/WS) + 三维边界权限与会话授权缓存 | 1周 | 📋 规划 |
+| Phase 29 | **[Antigravity A5]** 有状态多轮 Subagent (`send_message`) + `ModelTier` 分级路由 + `git worktree` 写隔离 + `run_workflow` 脚本编排 | 2周 | 📋 规划 |
 
-**已完成: v0.54.0** (254 tests, clippy 0 warnings)
+**当前基线: v0.56.0** (287 tests, clippy 0 warnings)
+
+---
+
+## Phase 25 – 29: 对标 Google Antigravity 的下一代架构演进 📋
+
+> **设计文档**: [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md)
+
+| Phase | 编号 | 核心架构升级 | 优先级 |
+|-------|------|-------------|:------:|
+| Phase 25 | A1 + A7 | 通用 MCP 宿主 (`stdio` / `Streamable HTTP`) + **Eager/Lazy 分级 Schema 加载** (`call_mcp_tool` / `read_mcp_resource`) + 双轨无损 `transcript_full.jsonl` 与会话 `artifacts/`/`scratch/` 隔离 | P0 |
+| Phase 26 | A2 + A3 | 工作区向上递归发现 (`AGENTS.md` 条件 Rules + 含 `references/`/`scripts/` 的复合 `SKILL.md` + `plugin.json`) + `PreToolUse`/`PostToolUse`/`Stop` 生命周期钩子 | P0 |
+| Phase 27 | A4 | `WaitMsBeforeAsync` 前后台平滑晋升 + `manage_task` + 动态 `schedule` 工具 (`timer_condition` 提前取消) + Reactive Session Wakeup 免轮询唤醒 | P1 |
+| Phase 28 | A6 | 协议中立 `ask_question` 多通道结构化追问 + 工作区边界/命令前缀/网络域名三维策略与会话级 `"Always Allow"` 授权缓存 | P1 |
+| Phase 29 | A5 | `define_subagent` + `send_message` 多轮有状态子代理 + `ModelTier` (`lite`/`fast`/`pro`) 分级路由 + `git worktree` 并行写隔离 + Python IPC `run_workflow` 确定性编排 | P2 |
+
+---
+
+## Phase 23 – 24: 原生 Gemini、正交工作区原语与专家 SOP 引擎 ✅
+
+> **完成日期**: 2026-12 (v0.55.0 – v0.56.0)
+
+| # | 任务 | 状态 |
+|---|------|------|
+| 23.1 | 原生 `GeminiProvider` + `thought_signature` 跨厂商隔离与无签名历史回放拍平 | ✅ 完成 |
+| 23.2 | `ProviderClient` 按错误码冷却熔断器 (429/401/5xx 快速切备) + `/api/meetings/{lookup,draft}` | ✅ 完成 |
+| 24.1 | 正交工作区原语 (`file_read` 行区间、`file_edit`、`dir_list`、`grep_search`、免审批只读 `shell_inspect`) | ✅ 完成 |
+| 24.2 | 零密钥级联 `search_reach` (含 Gemini Native Search Grounding + 中英双语多源 RSS 重排) 与 `weather_reach` | ✅ 完成 |
+| 24.3 | `SKILL.md` 声明式 SOP 引擎 (`crates/skill/src/sop.rs`) + 系统提示词 1 行目录 + 免审批 `skill_load` 按需加载 | ✅ 完成 |
+| 24.4 | `plan_manage` 步骤规划 + `spawn_subagent` `research` 只读隔离与 `tasks` 并发扇出 + `session_search` FTS5+BM25 | ✅ 完成 |
 
 ---
 

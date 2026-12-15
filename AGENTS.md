@@ -1,12 +1,12 @@
 # PROJECT KNOWLEDGE BASE
 
-**Updated:** 2026-08-14 (v0.54.0)
-**Authoritative docs:** `docs/architecture.md` (设计) · `docs/PRODUCTION_READINESS.md` (上线阻塞项) · `CLAUDE.md` (工作约定)
+**Updated:** 2026-12-15 (v0.56.0)
+**Authoritative docs:** `docs/architecture.md` (设计) · `docs/ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md` (v0.60+ 演进蓝图) · `docs/PRODUCTION_READINESS.md` (上线阻塞项) · `CLAUDE.md` (工作约定)
 
 ## OVERVIEW
 
 RustClaw — Rust 实现的本地 AI 智能体网关 (Cargo workspace)。长驻网关接收多通道消息 →
-Agent 运行时驱动 LLM 循环与工具调用 → 持久化会话与记忆。架构理念参考 OpenClaw / Hermes Agent。
+Agent 运行时驱动 LLM 循环与工具调用 → 持久化会话与记忆。架构理念参考 OpenClaw / Hermes Agent / Google Antigravity。
 
 ## STRUCTURE
 
@@ -15,10 +15,10 @@ Agent 运行时驱动 LLM 循环与工具调用 → 持久化会话与记忆。�
 ├── Cargo.toml          # workspace root
 ├── crates/
 │   ├── gateway/        # axum HTTP/WS 服务器 + REST API + 通道事件循环 + 审批登记
-│   ├── agent/          # Agent 运行时 (会话/循环/预算/取消) + metrics.rs
-│   ├── tool/           # ToolRegistry / SandboxExecutor / ToolPolicy / reach.rs
-│   ├── skill/          # 动态技能 (生成/校验/审批) + skill_tool.rs (可调用封装)
-│   ├── provider/       # OpenAI / Anthropic / NVIDIA / Responses + 用量统计
+│   ├── agent/          # Agent 运行时 (会话/循环/预算/取消) + builtin_tools.rs + metrics.rs
+│   ├── tool/           # ToolRegistry / SandboxExecutor / ToolPolicy / workspace_ops.rs / reach.rs
+│   ├── skill/          # 双模技能: SKILL.md SOP (sop.rs) + 动态脚本 (生成/校验/审批/skill_tool.rs)
+│   ├── provider/       # Gemini / OpenAI / Anthropic / NVIDIA / Responses + 熔断降级 + 用量统计
 │   ├── memory/         # 三层记忆 + 安全扫描 (MemoryProvider trait)
 │   ├── compression/    # 上下文压缩 (配对安全 + 摘要 + token 估算)
 │   ├── storage/        # SQLite 会话持久化 + processed_events 判重
@@ -40,9 +40,9 @@ Agent 运行时驱动 LLM 循环与工具调用 → 持久化会话与记忆。�
 | HTTP/WS 服务与路由 | `crates/gateway/src/lib.rs` | axum router + handlers + 通道事件循环 |
 | Agent 循环 | `crates/agent/src/lib.rs` | `process_with_loop_budget` (预算/取消/压缩/工具批次) |
 | 运行指标 | `crates/agent/src/metrics.rs` | AtomicU64 计数器 → `GET /metrics` |
-| 工具执行与策略 | `crates/tool/src/lib.rs` | ToolRegistry / SandboxExecutor / ToolPolicy |
-| Agent-Reach 工具族 | `crates/tool/src/reach.rs` | Web/Video/GitHub/社交/BOSS/XHS/image_gen |
-| 技能系统 | `crates/skill/src/lib.rs` | SkillManager + OpenCodeGenerator |
+| 工具执行与策略 | `crates/tool/src/lib.rs`, `workspace_ops.rs` | ToolRegistry / SandboxExecutor / ToolPolicy / 正交工作区原语 |
+| Agent-Reach 工具族 | `crates/tool/src/reach.rs` | Search/Weather/Web/Video/GitHub/社交/BOSS/XHS/image_gen |
+| 技能系统 (SOP+动态) | `crates/skill/src/lib.rs`, `sop.rs` | SkillManager + `SKILL.md` SOP 引擎 + OpenCodeGenerator |
 | 技能→工具 | `crates/skill/src/skill_tool.rs` | `SkillTool` (Shell/Python, 沙箱执行) |
 | LLM Provider | `crates/provider/src/lib.rs` | 客户端 + 重试降级 + `record_usage` |
 | 压缩 | `crates/compression/src/lib.rs` | `sanitize_pairing` / `estimate_tokens` / 摘要素材 |
@@ -85,14 +85,14 @@ Agent 运行时驱动 LLM 循环与工具调用 → 持久化会话与记忆。�
 cargo build --release              # 构建
 cargo run --bin rustclaw-gateway   # 直接跑网关
 cargo run --bin rustclaw -- start  # 经 CLI 启动
-cargo test --workspace             # 全量测试 (254)
+cargo test --workspace             # 全量测试 (287)
 cargo clippy --all-targets         # lint (0 warnings)
 ```
 
 ## NOTES
 
 - 默认端口 `127.0.0.1:18789`;会话 TTL 3600s;最大迭代 100;单轮墙钟预算 600s
-- 工具总数 23 (5 内置 + 15 reach + memory/skill_manage/spawn_subagent) + 动态 `dyn_skill_*`
-- Provider: OpenAI / Anthropic / NVIDIA / `openai-responses`,支持重试与降级
+- 原生工具总数 31 (9 工作区与执行原语 + 16 reach + 6 高阶认知 memory/session_search/plan_manage/skill_load/skill_manage/spawn_subagent) + 动态 `dyn_skill_*`
+- Provider: Gemini (原生 + `thought_signature` 兼容) / OpenAI / Anthropic / NVIDIA / `openai-responses`,支持重试、冷却熔断与降级
 - 观测: `GET /metrics` (Prometheus)、`GET /api/usage` (token)、`GET /api/tools` (真正可调用的工具)
 - `cargo fmt` 未在全仓执行过,提交前只格式化自己改动的区域,避免混入大片无关 diff
