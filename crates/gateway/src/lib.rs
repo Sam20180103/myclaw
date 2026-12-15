@@ -49,6 +49,7 @@ pub struct Gateway {
     sessions: Arc<RwLock<HashMap<String, GatewaySession>>>,
     agent: Arc<AgentRuntime>,
     skill_manager: Arc<SkillManager>,
+    mcp_host: Arc<rustclaw_tool::McpHost>,
     approval_broadcaster: broadcast::Sender<SkillApprovalRequest>,
     channels: Arc<RwLock<HashMap<String, ChannelInfo>>>,
     #[allow(dead_code)]
@@ -61,6 +62,8 @@ pub struct Gateway {
     store: Option<Arc<SQLiteSessionStore>>,
     /// P1-8: Agent 运行事件广播 (通道侧订阅后推送进度)
     agent_events: broadcast::Sender<rustclaw_agent::AgentEvent>,
+    /// A4/A6: WebSocket 会话级服务端主动推送总线 `(session_key, json_frame)`
+    ws_push_tx: broadcast::Sender<(String, serde_json::Value)>,
 }
 
 pub struct GatewayConfig {
@@ -94,7 +97,7 @@ pub struct ChannelInfo {
     pub config: HashMap<String, serde_json::Value>,
 }
 
-/// G1: 一条待处理的工具审批请求 (供操作员经 REST/SSE 审批)。
+/// G1 + A6: 一条待处理的工具审批请求 (供操作员经 REST/SSE/聊天审批,支持会话级作用域缓存)。
 #[derive(Clone, serde::Serialize)]
 pub struct ToolApprovalRequest {
     pub id: String,
@@ -104,11 +107,14 @@ pub struct ToolApprovalRequest {
     /// P1-9: 发起审批的会话,用于把审批请求推回对应聊天
     #[serde(default)]
     pub session_key: String,
+    /// A6: 可缓存的授权作用域键（如 `command:cargo test` 或 `path:/etc`）
+    #[serde(default)]
+    pub scope_key: String,
 }
 
-/// G1: 工具审批登记处 —— Agent 的审批 hook 在此挂起,等待操作员裁决或超时。
+/// G1 + A6: 工具审批登记处 —— Agent 的审批 hook 在此挂起,等待操作员裁决 (`AllowOnce` / `AllowForSession` / `Deny`) 或超时。
 pub struct ApprovalRegistry {
-    pending: parking_lot::Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    pending: parking_lot::Mutex<HashMap<String, tokio::sync::oneshot::Sender<rustclaw_tool::ApprovalDecision>>>,
     meta: parking_lot::Mutex<HashMap<String, ToolApprovalRequest>>,
     broadcaster: broadcast::Sender<ToolApprovalRequest>,
     timeout: std::time::Duration,
@@ -126,12 +132,13 @@ impl ApprovalRegistry {
     }
 
     /// 发起一次审批请求并等待裁决;超时或通道关闭则默认拒绝 (fail-closed)。
-    async fn request(
+    async fn request_scoped(
         &self,
         tool_name: String,
         arguments: serde_json::Value,
         session_key: String,
-    ) -> bool {
+        scope_key: String,
+    ) -> rustclaw_tool::ApprovalDecision {
         let id = uuid::Uuid::new_v4().to_string();
         let req = ToolApprovalRequest {
             id: id.clone(),
@@ -142,6 +149,7 @@ impl ApprovalRegistry {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
             session_key,
+            scope_key,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending.lock().insert(id.clone(), tx);
@@ -150,8 +158,8 @@ impl ApprovalRegistry {
         warn!("tool '{}' awaiting approval (id={}, timeout={:?})", tool_name, id, self.timeout);
 
         let decision = match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(approved)) => approved,
-            _ => false, // 超时或发送端被丢弃 → 拒绝
+            Ok(Ok(dec)) => dec,
+            _ => rustclaw_tool::ApprovalDecision::Deny,
         };
         self.pending.lock().remove(&id);
         self.meta.lock().remove(&id);
@@ -159,9 +167,10 @@ impl ApprovalRegistry {
     }
 
     /// 操作员裁决一个挂起的审批;返回是否命中。
-    fn resolve(&self, id: &str, approved: bool) -> bool {
+    fn resolve(&self, id: &str, decision: rustclaw_tool::ApprovalDecision) -> bool {
+        self.meta.lock().remove(id);
         if let Some(tx) = self.pending.lock().remove(id) {
-            let _ = tx.send(approved);
+            let _ = tx.send(decision);
             true
         } else {
             false
@@ -200,7 +209,8 @@ fn event_is_new(store: &Option<Arc<SQLiteSessionStore>>, event_id: &str) -> bool
 
 impl Gateway {
     pub fn new(config: Config) -> Self {
-        let provider_client = Self::create_provider_client(&config.providers);
+        let provider_client =
+            Self::create_provider_client_with_tiers(&config.providers, &config.agent.model_tiers);
 
         let agent_config = AgentConfig {
             max_loop_iterations: config.agent.max_loop_iterations,
@@ -281,9 +291,49 @@ impl Gateway {
             }
         };
 
-        // 4. SkillManager — 同时注入 Agent (暴露 skill_manage 工具) 与 Gateway (审批 API)
-        let skill_manager = Arc::new(SkillManager::new(SkillConfig::default()));
+        // 4. SkillManager (含 A2 五层定制发现: Rules + 复合 SKILL.md + Plugins)
+        let cwd_opt = std::env::current_dir().ok();
+        let skill_manager = Arc::new(
+            SkillManager::new(SkillConfig::default()).with_customization_options(
+                rustclaw_skill::CustomizationDiscoveryOptions {
+                    workspace_dir: cwd_opt.clone(),
+                    profile_rules_dir: Config::rules_dir(),
+                    profile_skills_dir: Config::skills_dir(),
+                    profile_plugins_dir: Config::plugins_dir(),
+                    user_plugin_toggles: config.plugins.clone(),
+                },
+            ),
+        );
+        let custom_snap = skill_manager.refresh_customizations();
+        let (plugin_mcp_paths, plugin_hook_paths) = match &custom_snap {
+            Some(snap) => (snap.plugin_mcp_configs(), snap.plugin_hook_configs()),
+            None => (Vec::new(), Vec::new()),
+        };
         agent_builder = agent_builder.with_skill_manager(skill_manager.clone());
+
+        // 4.5 A1: 通用 MCP 宿主 — 自动发现 Plugin + Profile 级 + 当前工作区 `.rustclaw/mcp_config.json`
+        let mcp_host = Arc::new(rustclaw_tool::McpHost::default());
+        let mcp_paths =
+            rustclaw_tool::McpHost::discover_config_paths(cwd_opt.as_deref(), &plugin_mcp_paths);
+        if !mcp_paths.is_empty() {
+            if let Err(e) = mcp_host.load_config_files(&mcp_paths) {
+                warn!("Failed to load mcp_config.json: {}", e);
+            }
+        }
+        agent_builder = agent_builder.with_mcp_host(mcp_host.clone());
+
+        // 4.6 A3: 确定性生命周期钩子 — 自动发现 Plugin + Profile 级 + 当前工作区 `.rustclaw/hooks.json`
+        let hook_registry = Arc::new(rustclaw_agent::hooks::HookRegistry::new());
+        let hook_paths = rustclaw_agent::hooks::HookRegistry::discover_config_paths(
+            cwd_opt.as_deref(),
+            &plugin_hook_paths,
+        );
+        if !hook_paths.is_empty() {
+            if let Err(e) = hook_registry.load_config_files(&hook_paths) {
+                warn!("Failed to load hooks.json: {}", e);
+            }
+        }
+        agent_builder = agent_builder.with_hook_registry(hook_registry);
 
         // 5. G1: 工具策略 + 审批 hook。
         // 仅接 disabled_tools(拒绝) 与 require_approval;不把 enabled_tools 当硬白名单
@@ -302,14 +352,19 @@ impl Gateway {
                 },
             );
         }
-        agent_builder = agent_builder.with_tool_policy(tool_policy);
+        agent_builder = agent_builder
+            .with_tool_policy(tool_policy)
+            .with_permission_engine(rustclaw_tool::PermissionEngine::from_config(
+                &config.tools.permissions,
+                cwd_opt.clone(),
+            ));
 
         let approval_timeout = std::time::Duration::from_secs(120);
         let approval_registry = Arc::new(ApprovalRegistry::new(approval_timeout));
         {
             let reg = approval_registry.clone();
-            let hook: rustclaw_agent::ApprovalHook =
-                Arc::new(move |tool_name, args, session_key| {
+            let hook: rustclaw_agent::ScopedApprovalHook =
+                Arc::new(move |tool_name, args, session_key, scope_key| {
                     let reg = reg.clone();
                     Box::pin(async move {
                         // 工牌等无交互回推能力的网关会话若意外触发需审批工具,立即拒绝而非阻塞 HTTP 请求 120s
@@ -318,17 +373,19 @@ impl Gateway {
                                 "tool '{}' requires interactive approval, fast-rejecting for badge session {}",
                                 tool_name, session_key
                             );
-                            return false;
+                            return rustclaw_tool::ApprovalDecision::Deny;
                         }
-                        reg.request(tool_name, args, session_key).await
+                        reg.request_scoped(tool_name, args, session_key, scope_key)
+                            .await
                     })
                 });
-            agent_builder = agent_builder.with_approval_hook(hook);
+            agent_builder = agent_builder.with_scoped_approval_hook(hook);
         }
 
         // P1-8: Agent 事件广播 — 通道侧据此给用户推送"正在调用 X"的进度,
         // 否则多工具任务里用户要静默等好几分钟。
         let (agent_events, _) = broadcast::channel::<rustclaw_agent::AgentEvent>(256);
+        let (ws_push_tx, _) = broadcast::channel::<(String, serde_json::Value)>(256);
         {
             let tx = agent_events.clone();
             agent_builder = agent_builder.with_event_callback(Box::new(move |event| {
@@ -466,6 +523,7 @@ impl Gateway {
             sessions: Arc::new(RwLock::new(HashMap::with_capacity(64))),
             agent,
             skill_manager,
+            mcp_host,
             approval_broadcaster: approval_tx,
             channels: Arc::new(RwLock::new(channels)),
             feishu_channel,
@@ -474,6 +532,7 @@ impl Gateway {
             approval_registry,
             store,
             agent_events,
+            ws_push_tx,
         }
     }
 
@@ -499,21 +558,60 @@ impl Gateway {
                 }
             }
             "/approve" | "/reject" => {
-                let approved = cmd == "/approve";
                 if arg.is_empty() {
-                    return Some(format!("用法: {} <审批ID>", cmd));
+                    return Some(format!("用法: {} <审批ID> [always]", cmd));
                 }
-                if self.approval_registry.resolve(arg, approved) {
-                    Some(format!(
-                        "审批 {} 已{}",
-                        arg,
-                        if approved { "批准" } else { "拒绝" }
-                    ))
+                let mut parts = arg.split_whitespace();
+                let id = parts.next().unwrap_or("");
+                let mode_tok = parts.next().unwrap_or("").to_ascii_lowercase();
+                let decision = if cmd == "/reject" {
+                    rustclaw_tool::ApprovalDecision::Deny
+                } else if matches!(mode_tok.as_str(), "always" | "session") {
+                    rustclaw_tool::ApprovalDecision::AllowForSession
                 } else {
-                    Some(format!("审批 {} 不存在或已超时", arg))
+                    rustclaw_tool::ApprovalDecision::AllowOnce
+                };
+                if self.approval_registry.resolve(id, decision) {
+                    let label = match decision {
+                        rustclaw_tool::ApprovalDecision::AllowOnce => "已批准 (本次)",
+                        rustclaw_tool::ApprovalDecision::AllowForSession => {
+                            "已批准 (本会话同类操作免审；注: dyn_skill_* 仍需逐次审批)"
+                        }
+                        rustclaw_tool::ApprovalDecision::Deny => "已拒绝",
+                    };
+                    Some(format!("审批 {} {}", id, label))
+                } else {
+                    Some(format!("审批 {} 不存在或已超时", id))
                 }
             }
-            _ => None,
+            "/answer" => {
+                if arg.is_empty() {
+                    return Some("用法: /answer <选项序号或自定义回答>".to_string());
+                }
+                if let Some(ask_id) = self
+                    .agent
+                    .interaction_registry()
+                    .resolve_for_session_text(session_key, arg)
+                {
+                    Some(format!("✅ 已提交问题 {} 的回答，正在继续执行。", ask_id))
+                } else {
+                    Some("当前会话没有等待回答的结构化追问。".to_string())
+                }
+            }
+            _ => {
+                // A6: 若当前会话正挂起等待 `ask_question` 且用户直接回复了非斜杠命令（如微信/飞书回复序号 "1" 或 "1,3"），
+                // 在会话锁之前直接捕获解挂，既零心智负担又不阻塞 `/stop`！
+                if !cmd.starts_with('/') {
+                    if let Some(ask_id) = self
+                        .agent
+                        .interaction_registry()
+                        .resolve_for_session_text(session_key, text)
+                    {
+                        return Some(format!("✅ 已收到选择 ({})，继续处理中...", ask_id));
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -554,8 +652,17 @@ impl Gateway {
                     }
                 }
             }
-            _ => {} // http/ws/webhook 为请求-响应模型,无带外推送通道
+            _ => {} // http/webhook 为请求-响应模型,无带外推送通道
         }
+        // A4/A6: 同步广播给订阅该 sessionKey 的活跃 WebSocket 客户端
+        let _ = self.ws_push_tx.send((
+            session_key.to_string(),
+            serde_json::json!({
+                "type": "notification",
+                "sessionKey": session_key,
+                "content": text,
+            }),
+        ));
     }
 
     /// P0-4: 入站事件判重。`true` = 首次见到,应当处理;`false` = 重复投递,必须丢弃。
@@ -763,6 +870,43 @@ impl Gateway {
         ProviderClient::with_providers(clients)
     }
 
+    /// A5: 构造带 `[agent.model_tiers]` (`lite` / `fast` / `pro`) 分级路由的 `ProviderClient`。
+    /// 档位值既可填写已配置的 provider `name`（如 `fast = "nvidia"`），也可直接填写模型名（复用主 Provider 凭据与协议）。
+    fn create_provider_client_with_tiers(
+        providers: &[ProviderConfig],
+        tiers: &rustclaw_config::ModelTiersConfig,
+    ) -> ProviderClient {
+        let mut client = Self::create_provider_client(providers);
+        if providers.is_empty() {
+            return client;
+        }
+        for (tier_name, spec_opt) in [
+            ("lite", tiers.lite.as_deref()),
+            ("fast", tiers.fast.as_deref()),
+            ("pro", tiers.pro.as_deref()),
+        ] {
+            let Some(spec) = spec_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let tier_cfg = if let Some(named) = providers
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(spec))
+            {
+                named.clone()
+            } else {
+                let mut primary = providers[0].clone();
+                primary.default_model = Some(spec.to_string());
+                primary
+            };
+            // 通过单元素 create_provider_client 复用全套凭据与协议解析逻辑
+            let single = Self::create_provider_client(&[tier_cfg]);
+            if let Some(prov) = single.first_provider() {
+                client = client.with_tier_provider(tier_name, prov);
+            }
+        }
+        client
+    }
+
     pub fn with_agent(mut self, agent: Arc<AgentRuntime>) -> Self {
         self.agent = agent;
         self
@@ -775,6 +919,37 @@ impl Gateway {
 
     pub async fn start(&self) -> anyhow::Result<()> {
         self.skill_manager.init().await?;
+        let mcp_synced = self
+            .mcp_host
+            .sync_tools(Some(self.agent.tool_registry()))
+            .await;
+        if mcp_synced > 0 {
+            info!("MCP host synced {} tool(s) across configured servers", mcp_synced);
+        }
+
+        // A4: 启动 Reactive Session Wakeup 总线（恢复持久化动态 Cron，后台任务/定时器/子代理完成时自动唤醒会话并推送至通道）
+        {
+            let gw = self.clone();
+            let outbound: rustclaw_agent::WakeupOutboundHook =
+                Arc::new(move |session_key, message| {
+                    let gw = gw.clone();
+                    Box::pin(async move {
+                        let text = content_to_text(message.content);
+                        if !text.trim().is_empty() {
+                            gw.notify_session(&session_key, &text).await;
+                            let _ = gw.ws_push_tx.send((
+                                session_key.clone(),
+                                serde_json::json!({
+                                    "type": "wakeup_response",
+                                    "sessionKey": session_key,
+                                    "content": text,
+                                }),
+                            ));
+                        }
+                    })
+                });
+            self.agent.start_reactive_wakeup_loop(Some(outbound));
+        }
 
         // R1/R3: 周期性维护 — 清理过期/超限会话并回收会话锁。
         // 此前 cleanup_expired 无任何调用方,会话与锁均无界增长。
@@ -891,6 +1066,7 @@ impl Gateway {
             .route("/api/session", axum::routing::get(session_list_handler))
             .route("/api/session/:id", axum::routing::delete(session_delete_handler))
             .route("/api/session/:id/cancel", axum::routing::post(session_cancel_handler))
+            .route("/api/session/:id/artifacts", axum::routing::get(session_artifacts_handler))
             .route("/api/usage", axum::routing::get(usage_handler))
             .route("/metrics", get(metrics_handler))
             .route("/api/session/:id", axum::routing::get(session_get_handler))
@@ -915,8 +1091,11 @@ impl Gateway {
             .route("/api/skill/:id/reject", axum::routing::post(skill_reject_handler))
             .route("/api/skill/approval/subscribe", get(skill_approval_subscribe_handler))
             .route("/api/tools", axum::routing::get(tools_list_handler))
+            .route("/api/mcp", axum::routing::get(mcp_status_handler))
             .route("/api/tools/approvals", axum::routing::get(tool_approvals_list_handler))
             .route("/api/tools/approvals/:id", axum::routing::post(tool_approval_resolve_handler))
+            .route("/api/interactions", axum::routing::get(interactions_list_handler))
+            .route("/api/interactions/:id", axum::routing::post(interaction_resolve_handler))
             .layer(cors)
             .layer(axum::middleware::from_fn_with_state(Arc::new(self.clone()), api_key_auth))
             .with_state(Arc::new(self.clone()));
@@ -976,11 +1155,42 @@ impl Gateway {
                         let t: String = raw.chars().take(300).collect();
                         t
                     };
+                    let is_dyn_skill = req.tool_name.starts_with(rustclaw_tool::SKILL_TOOL_PREFIX);
+                    let always_hint = if is_dyn_skill {
+                        ""
+                    } else {
+                        "\n或回复 `/approve <ID> always` 在本会话内对同作用域操作免审"
+                    };
                     let text = format!(
-                        "⚠️ 需要审批\n工具: {}\n参数: {}\n\n回复 `/approve {}` 批准,或 `/reject {}` 拒绝 (超时自动拒绝)",
-                        req.tool_name, args, req.id, req.id
+                        "⚠️ 需要审批\n工具: {}\n作用域: {}\n参数: {}\n\n回复 `/approve {}` 批准本次{}，或 `/reject {}` 拒绝 (超时自动拒绝)",
+                        req.tool_name, req.scope_key, args, req.id, always_hint, req.id
                     );
                     gw.notify_session(&req.session_key, &text).await;
+                }
+            });
+        }
+
+        // A6: 结构化追问 `ask_question` 多通道广播（飞书/微信推送交互菜单，WebSocket 推送结构化 JSON 事件）
+        {
+            let gw = self.clone();
+            let mut rx = self.agent.interaction_registry().subscribe();
+            tokio::spawn(async move {
+                while let Ok(item) = rx.recv().await {
+                    if item.session_key.is_empty() {
+                        continue;
+                    }
+                    let menu = item.format_chat_menu();
+                    gw.notify_session(&item.session_key, &menu).await;
+                    let _ = gw.ws_push_tx.send((
+                        item.session_key.clone(),
+                        serde_json::json!({
+                            "type": "ask_question",
+                            "interactionId": item.id,
+                            "sessionKey": item.session_key,
+                            "questions": item.questions,
+                            "menu": menu,
+                        }),
+                    ));
                 }
             });
         }
@@ -1180,54 +1390,89 @@ async fn ws_handler(
 
 async fn handle_ws_connection(mut socket: axum::extract::ws::WebSocket, state: Arc<Gateway>) {
     use axum::extract::ws::Message as WsMessage;
+    use std::collections::HashSet;
 
     let conn_session = uuid::Uuid::new_v4().to_string();
     info!("WebSocket client connected: conn_session={}", conn_session);
 
-    while let Some(Ok(msg)) = socket.recv().await {
-        match msg {
-            WsMessage::Text(text) => {
-                // 支持 JSON {sessionKey, content} 或纯文本
-                let (session_key, content) = match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(v) if v.is_object() => {
-                        let sk = v.get("sessionKey")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| conn_session.clone());
-                        let c = v.get("content").and_then(|s| s.as_str()).unwrap_or("").to_string();
-                        (sk, c)
-                    }
-                    _ => (conn_session.clone(), text.to_string()),
-                };
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+    let mut push_rx = state.ws_push_tx.subscribe();
+    let mut watched_sessions: HashSet<String> = HashSet::from([conn_session.clone()]);
 
-                if content.trim().is_empty() {
-                    continue;
-                }
-
-                let envelope = Envelope::new(
-                    "websocket",
-                    &session_key,
-                    Message { role: Role::User, content: Content::text(content) },
-                );
-
-                let payload = match state.agent.process_with_loop(envelope).await {
-                    Ok(AgentResponse { session_key, message, .. }) => serde_json::json!({
-                        "type": "response",
-                        "sessionKey": session_key,
-                        "content": content_to_text(message.content),
-                    }),
-                    Err(e) => serde_json::json!({ "type": "error", "error": e.to_string() }),
-                };
-
-                if socket.send(WsMessage::Text(payload.to_string())).await.is_err() {
+    loop {
+        tokio::select! {
+            Some(frame) = out_rx.recv() => {
+                if socket.send(frame).await.is_err() {
                     break;
                 }
             }
-            WsMessage::Close(_) => break,
-            WsMessage::Ping(p) => {
-                let _ = socket.send(WsMessage::Pong(p)).await;
+            Ok((target_session, payload)) = push_rx.recv() => {
+                if watched_sessions.contains(&target_session)
+                    && socket.send(WsMessage::Text(payload.to_string())).await.is_err()
+                {
+                    break;
+                }
             }
-            _ => {}
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                match msg {
+                    WsMessage::Text(text) => {
+                        let (session_key, content) = match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(v) if v.is_object() => {
+                                let sk = v.get("sessionKey")
+                                    .and_then(|s| s.as_str())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| conn_session.clone());
+                                let c = v.get("content").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                                (sk, c)
+                            }
+                            _ => (conn_session.clone(), text.to_string()),
+                        };
+
+                        if content.trim().is_empty() {
+                            continue;
+                        }
+                        watched_sessions.insert(session_key.clone());
+
+                        // 锁前控制命令 (/stop /approve /reject /answer /clear) 立即处理，绝不被运行中的任务阻塞
+                        if let Some(reply) = state.handle_chat_command(&session_key, &content) {
+                            let cmd_payload = serde_json::json!({
+                                "type": "command_ack",
+                                "sessionKey": session_key,
+                                "content": reply,
+                            });
+                            let _ = out_tx.send(WsMessage::Text(cmd_payload.to_string()));
+                            continue;
+                        }
+
+                        let st = state.clone();
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            let envelope = Envelope::new(
+                                "websocket",
+                                &session_key,
+                                Message { role: Role::User, content: Content::text(content) },
+                            );
+                            let payload = match st.agent.process_with_loop(envelope).await {
+                                Ok(AgentResponse { session_key, message, .. }) => serde_json::json!({
+                                    "type": "response",
+                                    "sessionKey": session_key,
+                                    "content": content_to_text(message.content),
+                                }),
+                                Err(e) => serde_json::json!({ "type": "error", "error": e.to_string() }),
+                            };
+                            let _ = tx.send(WsMessage::Text(payload.to_string()));
+                        });
+                    }
+                    WsMessage::Close(_) => break,
+                    WsMessage::Ping(p) => {
+                        let _ = out_tx.send(WsMessage::Pong(p));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     info!("WebSocket client disconnected: conn_session={}", conn_session);
@@ -1459,6 +1704,52 @@ async fn session_cancel_handler(
 ) -> Json<serde_json::Value> {
     let cancelled = state.agent.cancel_session(&id);
     api_success(serde_json::json!({ "session": id, "cancelled": cancelled }))
+}
+
+/// A7: 列出或读取指定会话 `artifacts/` 目录下的交付产物 (`GET /api/session/:id/artifacts[?file=...]`)。
+async fn session_artifacts_handler(
+    State(state): State<Arc<Gateway>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(file) = query.get("file") {
+        return match state.agent.read_session_artifact(&id, file) {
+            Ok(content) => (
+                StatusCode::OK,
+                api_success(serde_json::json!({
+                    "session": id,
+                    "file": file,
+                    "content": content,
+                })),
+            ),
+            Err(err) => (StatusCode::NOT_FOUND, api_error(&err)),
+        };
+    }
+    let dirs = state.agent.session_sandbox().dirs_for(&id);
+    let artifacts = state.agent.list_session_artifacts(&id);
+    (
+        StatusCode::OK,
+        api_success(serde_json::json!({
+            "session": id,
+            "artifacts_dir": dirs.artifacts.to_string_lossy(),
+            "scratch_dir": dirs.scratch.to_string_lossy(),
+            "compact_transcript": dirs.compact_transcript.to_string_lossy(),
+            "full_transcript": dirs.full_transcript.to_string_lossy(),
+            "count": artifacts.len(),
+            "artifacts": artifacts,
+        })),
+    )
+}
+
+/// A1: 查看已加载的声明式 MCP Servers 及 Lazy 目录状态 (`GET /api/mcp`)。
+async fn mcp_status_handler(
+    State(state): State<Arc<Gateway>>,
+) -> Json<serde_json::Value> {
+    api_success(serde_json::json!({
+        "servers": state.mcp_host.server_names(),
+        "schema_cache_dir": state.mcp_host.schema_cache_dir().to_string_lossy(),
+        "lazy_catalog": state.mcp_host.format_lazy_catalog_prompt(),
+    }))
 }
 
 /// P2-13: token 用量统计 (进程启动以来累计,含按模型细分)。
@@ -1757,20 +2048,61 @@ async fn tool_approvals_list_handler(
 }
 
 #[derive(serde::Deserialize)]
-struct ApprovalDecision {
+struct ApprovalDecisionBody {
     approved: bool,
+    #[serde(default)]
+    always_allow: bool,
 }
 
-/// G1: 操作员裁决一个待审批的工具调用。
+/// G1 + A6: 操作员裁决一个待审批的工具调用（支持 `always_allow: true` 写入会话授权缓存）。
 async fn tool_approval_resolve_handler(
     State(state): State<Arc<Gateway>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Json(body): Json<ApprovalDecision>,
+    Json(body): Json<ApprovalDecisionBody>,
 ) -> Json<serde_json::Value> {
-    if state.approval_registry.resolve(&id, body.approved) {
-        api_success(serde_json::json!({ "id": id, "approved": body.approved }))
+    let decision = if !body.approved {
+        rustclaw_tool::ApprovalDecision::Deny
+    } else if body.always_allow {
+        rustclaw_tool::ApprovalDecision::AllowForSession
+    } else {
+        rustclaw_tool::ApprovalDecision::AllowOnce
+    };
+    if state.approval_registry.resolve(&id, decision) {
+        api_success(serde_json::json!({
+            "id": id,
+            "approved": body.approved,
+            "decision": decision,
+        }))
     } else {
         api_error(&format!("no pending approval with id {}", id))
+    }
+}
+
+/// A6: 列出当前挂起的结构化人机追问 (`GET /api/interactions`)。
+async fn interactions_list_handler(
+    State(state): State<Arc<Gateway>>,
+) -> Json<serde_json::Value> {
+    api_success(serde_json::json!({
+        "pending": state.agent.interaction_registry().list(),
+    }))
+}
+
+/// A6: 提交结构化追问答案 (`POST /api/interactions/:id`)。
+async fn interaction_resolve_handler(
+    State(state): State<Arc<Gateway>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(payload): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if state.agent.interaction_registry().resolve(&id, payload) {
+        (
+            StatusCode::OK,
+            api_success(serde_json::json!({ "id": id, "resolved": true })),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            api_error(&format!("no pending interaction with id {}", id)),
+        )
     }
 }
 

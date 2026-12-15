@@ -18,6 +18,15 @@ pub struct SopSkill {
     pub path: Option<PathBuf>,
     /// Whether this SOP is a built-in default (can be overridden by a disk SKILL.md of the same name)
     pub builtin: bool,
+    /// A2: 复合目录型 `SKILL.md` 的根目录（用于二级渐进式披露按需读取 `references/` 与 `scripts/`）
+    #[serde(default)]
+    pub root_dir: Option<PathBuf>,
+    /// A2: 技能目录下发现的 `references/`（及 `examples/`）配套参考文件相对路径列表
+    #[serde(default)]
+    pub references: Vec<String>,
+    /// A2: 技能目录下发现的 `scripts/` 辅助脚本相对路径列表
+    #[serde(default)]
+    pub scripts: Vec<String>,
 }
 
 #[derive(Default)]
@@ -335,6 +344,11 @@ pub fn parse_skill_md(
         ));
     }
 
+    let (root_dir, references, scripts) = path
+        .as_deref()
+        .map(discover_skill_companion_files)
+        .unwrap_or((None, Vec::new(), Vec::new()));
+
     Ok(SopSkill {
         name,
         description,
@@ -342,7 +356,61 @@ pub fn parse_skill_md(
         body,
         path,
         builtin: false,
+        root_dir,
+        references,
+        scripts,
     })
+}
+
+/// A2: 当 SOP 来自目录型 `<skill_dir>/SKILL.md` 时，自动扫描配套 `references/`、`examples/` 与 `scripts/` 子目录。
+pub fn discover_skill_companion_files(
+    skill_md_path: &std::path::Path,
+) -> (Option<PathBuf>, Vec<String>, Vec<String>) {
+    let is_dir_skill = skill_md_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"));
+    if !is_dir_skill {
+        return (None, Vec::new(), Vec::new());
+    }
+    let Some(parent) = skill_md_path.parent() else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let root = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let mut references = collect_relative_files(&root, "references");
+    references.extend(collect_relative_files(&root, "examples"));
+    references.sort();
+    let mut scripts = collect_relative_files(&root, "scripts");
+    scripts.sort();
+    (Some(root), references, scripts)
+}
+
+fn collect_relative_files(root: &std::path::Path, subdir: &str) -> Vec<String> {
+    let target = root.join(subdir);
+    if !target.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![target];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn format_yaml_scalar(value: &str) -> String {
@@ -441,6 +509,9 @@ pub fn builtin_sops() -> Vec<SopSkill> {
                 .to_string(),
             path: None,
             builtin: true,
+            root_dir: None,
+            references: Vec::new(),
+            scripts: Vec::new(),
         },
         SopSkill {
             name: "codebase-investigation".to_string(),
@@ -473,6 +544,9 @@ pub fn builtin_sops() -> Vec<SopSkill> {
                 .to_string(),
             path: None,
             builtin: true,
+            root_dir: None,
+            references: Vec::new(),
+            scripts: Vec::new(),
         },
         SopSkill {
             name: "daily-briefing".to_string(),
@@ -502,6 +576,9 @@ pub fn builtin_sops() -> Vec<SopSkill> {
                 .to_string(),
             path: None,
             builtin: true,
+            root_dir: None,
+            references: Vec::new(),
+            scripts: Vec::new(),
         },
     ]
 }

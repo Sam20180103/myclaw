@@ -470,13 +470,43 @@ impl Tool for SkillLoadTool {
         }
 
         if let Some(sop) = self.skills.get_sop(name) {
-            Ok(json!({
+            // A2: 复合目录型 SKILL.md 加载时自动将其根目录加入会话只读白名单，并返回 references/ 与 scripts/ 清单实现二级渐进式披露
+            if let Some(ref root) = sop.root_dir {
+                rustclaw_tool::register_extra_allowed_dir(root);
+            }
+            let mut resp = json!({
                 "success": true,
+                "kind": "skill",
                 "name": sop.name,
                 "description": sop.description,
                 "tags": sop.tags,
                 "builtin": sop.builtin,
                 "instructions": sop.body,
+            });
+            if let Some(obj) = resp.as_object_mut() {
+                if let Some(ref root) = sop.root_dir {
+                    obj.insert(
+                        "skill_root_dir".to_string(),
+                        json!(root.to_string_lossy().to_string()),
+                    );
+                }
+                if !sop.references.is_empty() {
+                    obj.insert("references".to_string(), json!(sop.references));
+                }
+                if !sop.scripts.is_empty() {
+                    obj.insert("scripts".to_string(), json!(sop.scripts));
+                }
+            }
+            Ok(resp)
+        } else if let Some(rule) = self.skills.get_model_decision_rule(name) {
+            Ok(json!({
+                "success": true,
+                "kind": "rule",
+                "name": rule.name,
+                "description": rule.description,
+                "layer": rule.layer,
+                "source_path": rule.canonical_path.to_string_lossy(),
+                "instructions": rule.body,
             }))
         } else {
             let available: Vec<String> = self

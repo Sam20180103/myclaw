@@ -2250,6 +2250,16 @@ fn is_retryable(e: &ProviderError) -> bool {
     }
 }
 
+fn normalize_tier_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lite" | "flash_lite" | "flash-lite" => "lite".to_string(),
+        "fast" | "flash" => "fast".to_string(),
+        "pro" => "pro".to_string(),
+        "inherit" => "inherit".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// 多 Provider 客户端 (G3 + 熔断冷却): 持有有序 provider 列表 (主在前,其余为降级备选);
 /// - 单 provider 时按 `max_retries` 指数退避重试;
 /// - 多 provider 时带**按 Provider 熔断冷却**:当主模型触发 429 限流 / 鉴权失败 / 连续 5xx 超时时,
@@ -2259,6 +2269,8 @@ pub struct ProviderClient {
     providers: Vec<Arc<dyn LlmProvider>>, // 主 provider 在 index 0,后续为 fallback
     cooldowns: Arc<Vec<std::sync::Mutex<Option<std::time::Instant>>>>,
     max_retries: u32,                     // 单个 provider 的额外重试次数 (退避)
+    /// A5: 模型分级路由映射 (`lite` / `fast` / `pro` -> 专用首选 Provider)
+    tier_providers: Arc<HashMap<String, Arc<dyn LlmProvider>>>,
 }
 
 impl ProviderClient {
@@ -2277,7 +2289,41 @@ impl ProviderClient {
             providers,
             cooldowns: Arc::new(cooldowns),
             max_retries: 2,
+            tier_providers: Arc::new(HashMap::new()),
         }
+    }
+
+    /// A5: 注册指定档位 (`lite` / `fast` / `pro`) 的首选 Provider。
+    pub fn with_tier_provider(mut self, tier: &str, provider: Arc<dyn LlmProvider>) -> Self {
+        let mut map = (*self.tier_providers).clone();
+        map.insert(normalize_tier_name(tier), provider);
+        self.tier_providers = Arc::new(map);
+        self
+    }
+
+    pub fn has_tier(&self, tier: &str) -> bool {
+        self.tier_providers
+            .contains_key(&normalize_tier_name(tier))
+    }
+
+    /// A5: 按模型分级 (`inherit` / `lite` / `fast` / `pro`) 解析对应的 `ProviderClient`（保留原有主备链作为降级兜底）。
+    pub fn for_tier(&self, tier: Option<&str>) -> Self {
+        let Some(raw) = tier.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.clone();
+        };
+        let key = normalize_tier_name(raw);
+        if key == "inherit" {
+            return self.clone();
+        }
+        let Some(tier_prov) = self.tier_providers.get(&key) else {
+            return self.clone();
+        };
+        let mut chain = Vec::with_capacity(self.providers.len() + 1);
+        chain.push(tier_prov.clone());
+        chain.extend(self.providers.iter().cloned());
+        let mut client = Self::with_providers(chain).with_max_retries(self.max_retries);
+        client.tier_providers = self.tier_providers.clone();
+        client
     }
 
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
@@ -2288,6 +2334,11 @@ impl ProviderClient {
     /// 是否已配置至少一个 provider。
     pub fn is_configured(&self) -> bool {
         !self.providers.is_empty()
+    }
+
+    /// 返回主 Provider 句柄（供分层路由提取单个 Provider 实例）。
+    pub fn first_provider(&self) -> Option<Arc<dyn LlmProvider>> {
+        self.providers.first().cloned()
     }
 
     /// 退避时长 (指数: 200ms, 400ms, 800ms, 上限 5s)。

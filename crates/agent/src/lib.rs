@@ -1,5 +1,10 @@
 pub mod builtin_tools;
+pub mod hooks;
+pub mod interaction;
 pub mod metrics;
+pub mod multi_agent;
+pub mod schedule_tool;
+pub mod transcript;
 
 use rustclaw_protocol::{Message, Envelope, Role, Content, ToolCallSpec};
 use rustclaw_tool::{ToolRegistry, ToolCall, ToolPolicy};
@@ -53,6 +58,23 @@ pub type ApprovalHook = Arc<
         + Sync,
 >;
 
+/// A6: 支持细粒度作用域会话缓存 (`AllowOnce` / `AllowForSession` / `Deny`) 的增强型审批回调。
+pub type ScopedApprovalHook = Arc<
+    dyn Fn(
+            String,
+            serde_json::Value,
+            String,
+            String,
+        ) -> Pin<Box<dyn Future<Output = rustclaw_tool::ApprovalDecision> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A4: 异步响应式唤醒完成后的通道推送回调 `(session_key, assistant_message)`
+pub type WakeupOutboundHook = Arc<
+    dyn Fn(String, Message) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 use dashmap::DashMap;
 
 /// Agent 运行时 — 核心执行引擎
@@ -64,15 +86,27 @@ pub struct AgentRuntime {
     provider_client: ProviderClient,           // LLM 提供商客户端
     memory_manager: Option<Arc<dyn MemoryProvider>>, // 可选: 记忆后端 (G6: trait 抽象)
     skill_manager: Option<Arc<rustclaw_skill::SkillManager>>, // 可选: 技能管理器 (供 SOP 目录注入)
+    mcp_host: Option<Arc<rustclaw_tool::McpHost>>, // A1: 可选通用 MCP 宿主 (Eager/Lazy Schema 加载)
     context_compressor: Option<Arc<ContextCompressor>>, // 可选: 上下文压缩器
     event_callback: Option<Arc<EventCallback>>, // 可选: 事件回调
     iteration_budget: Option<u32>,             // 可选: 迭代预算 (父子Agent共享)
     session_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>, // 会话锁
     cancel_tokens: DashMap<String, tokio::sync::watch::Sender<bool>>, // P1-5: 会话取消句柄
     session_plans: Arc<DashMap<String, Vec<PlanStep>>>, // 每会话结构化步骤计划
+    session_sandbox: Arc<transcript::SessionSandbox>, // A7: 双轨无损轨迹与会话 artifacts/scratch 隔离
+    hook_registry: Arc<hooks::HookRegistry>,    // A3: 确定性生命周期钩子注册表
+    task_manager: Arc<rustclaw_tool::TaskManager>, // A4: 后台异步任务管理器
+    dynamic_scheduler: Arc<schedule_tool::DynamicScheduler>, // A4: 动态定时器与持久化 Cron 调度器
+    wakeup_rx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<rustclaw_tool::WakeupNotification>>>,
+    interaction_registry: Arc<interaction::InteractionRegistry>, // A6: 结构化追问挂起登记表
+    permission_engine: rustclaw_tool::PermissionEngine, // A6: 三维边界权限矩阵
+    permission_cache: Arc<rustclaw_tool::SessionPermissionCache>, // A6: 会话级授权缓存
+    subagent_coordinator: Arc<multi_agent::SubagentCoordinator>, // A5: 有状态多轮子代理协调器
+    session_cwds: DashMap<String, std::path::PathBuf>, // A5: 子代理级独立工作目录 (`worktree`/`clone`)
     base_system_prompt: String,                 // 基础系统提示
     tool_policy: ToolPolicy,                    // G1: 工具策略 (允许/拒绝/需审批)
     approval_hook: Option<ApprovalHook>,        // G1: 工具审批回调 (fail-closed)
+    scoped_approval_hook: Option<ScopedApprovalHook>, // A6: 带作用域缓存的审批回调
 }
 
 const DEFAULT_BASE_SYSTEM_PROMPT: &str = r#"你是 RustClaw，一个专业、自主、可靠的个人智能体 (Personal AI Agent)。
@@ -472,6 +506,24 @@ impl AgentRuntime {
         registry.register_all_tools_with_config(reach_config);
         let session_plans = Arc::new(DashMap::new());
         registry.register(Arc::new(PlanManageTool::new(session_plans.clone())));
+        let task_manager = Arc::new(rustclaw_tool::TaskManager::default());
+        let (wakeup_tx, wakeup_rx) = tokio::sync::mpsc::unbounded_channel();
+        task_manager.set_wakeup_sender(wakeup_tx);
+        // 用接入 TaskManager 的 ShellExecTool 替换基础注册项，并挂载 manage_task 与 schedule 工具
+        registry.register(Arc::new(
+            rustclaw_tool::ShellExecTool::default().with_task_manager(task_manager.clone()),
+        ));
+        registry.register(Arc::new(rustclaw_tool::ManageTaskTool::new(
+            task_manager.clone(),
+        )));
+        let dynamic_scheduler = schedule_tool::DynamicScheduler::new(task_manager.clone());
+        registry.register(Arc::new(schedule_tool::ScheduleTool::new(
+            dynamic_scheduler.clone(),
+        )));
+        let interaction_registry = Arc::new(interaction::InteractionRegistry::default());
+        registry.register(Arc::new(interaction::AskQuestionTool::new(
+            interaction_registry.clone(),
+        )));
         Self {
             config: config.clone(),
             session_manager: SessionManager::new(100, config.session_ttl_seconds),
@@ -479,21 +531,111 @@ impl AgentRuntime {
             provider_client: ProviderClient::new(None),
             memory_manager: None,
             skill_manager: None,
+            mcp_host: None,
             context_compressor: None,
             event_callback: None,
             iteration_budget: None,
             session_locks: DashMap::new(),
             cancel_tokens: DashMap::new(),
             session_plans,
+            session_sandbox: Arc::new(transcript::SessionSandbox::default()),
+            hook_registry: Arc::new(hooks::HookRegistry::new()),
+            task_manager,
+            dynamic_scheduler,
+            wakeup_rx: parking_lot::Mutex::new(Some(wakeup_rx)),
+            interaction_registry,
+            permission_engine: rustclaw_tool::PermissionEngine::default(),
+            permission_cache: Arc::new(rustclaw_tool::SessionPermissionCache::new()),
+            subagent_coordinator: Arc::new(multi_agent::SubagentCoordinator::new()),
+            session_cwds: DashMap::new(),
             base_system_prompt: DEFAULT_BASE_SYSTEM_PROMPT.to_string(),
             tool_policy: ToolPolicy::permissive(),
             approval_hook: None,
+            scoped_approval_hook: None,
         }
     }
 
     pub fn with_base_system_prompt(mut self, prompt: String) -> Self {
         self.base_system_prompt = prompt;
         self
+    }
+
+    /// A7: 自定义会话沙盒根目录（默认使用 `Config::sessions_dir()`，单测可指向临时目录）。
+    pub fn with_sessions_root(mut self, root: std::path::PathBuf) -> Self {
+        self.task_manager.set_sessions_root(root.clone());
+        self.session_sandbox = Arc::new(transcript::SessionSandbox::new(root));
+        self
+    }
+
+    pub fn task_manager(&self) -> &Arc<rustclaw_tool::TaskManager> {
+        &self.task_manager
+    }
+
+    pub fn dynamic_scheduler(&self) -> &Arc<schedule_tool::DynamicScheduler> {
+        &self.dynamic_scheduler
+    }
+
+    /// A4: 启动 Reactive Session Wakeup 免轮询唤醒循环（恢复持久化 Cron 并监听后台任务/定时器/子代理完成事件）。
+    pub fn start_reactive_wakeup_loop(
+        self: &Arc<Self>,
+        outbound_hook: Option<WakeupOutboundHook>,
+    ) -> bool {
+        let _ = self.dynamic_scheduler.restore_from_store();
+        let Some(mut rx) = self.wakeup_rx.lock().take() else {
+            return false;
+        };
+        let rt = self.clone();
+        tokio::spawn(async move {
+            while let Some(notif) = rx.recv().await {
+                let rt_inner = rt.clone();
+                let hook_inner = outbound_hook.clone();
+                tokio::spawn(async move {
+                    let prompt = format!(
+                        "[系统响应式异步唤醒 · {} | 来源: {}]\n{}",
+                        notif.kind, notif.sender_id, notif.message
+                    );
+                    let env = Envelope::new(
+                        "system_wakeup",
+                        &notif.session_key,
+                        Message {
+                            role: Role::User,
+                            content: Content::text(prompt),
+                        },
+                    );
+                    match rt_inner.process_with_loop(env).await {
+                        Ok(resp) => {
+                            if let Some(hook) = hook_inner {
+                                hook(resp.session_key, resp.message).await;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Reactive wakeup loop failed for session '{}': {}",
+                                notif.session_key,
+                                e
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        true
+    }
+
+    pub fn session_sandbox(&self) -> &Arc<transcript::SessionSandbox> {
+        &self.session_sandbox
+    }
+
+    pub fn list_session_artifacts(&self, session_key: &str) -> Vec<transcript::SessionArtifactInfo> {
+        self.session_sandbox.list_artifacts(session_key)
+    }
+
+    pub fn read_session_artifact(
+        &self,
+        session_key: &str,
+        relative_path: &str,
+    ) -> Result<String, String> {
+        self.session_sandbox.read_artifact(session_key, relative_path)
     }
 
     pub fn with_provider(mut self, provider: ProviderClient) -> Self {
@@ -525,6 +667,27 @@ impl AgentRuntime {
         self
     }
 
+    /// A1: 注入通用 MCP 宿主并自动挂载 4 个按需披露元工具 (`mcp_tool_inspect` / `call_mcp_tool` / `list_mcp_resources` / `read_mcp_resource`)。
+    pub fn with_mcp_host(mut self, host: Arc<rustclaw_tool::McpHost>) -> Self {
+        host.register_meta_tools(&self.tool_registry);
+        self.mcp_host = Some(host);
+        self
+    }
+
+    pub fn mcp_host(&self) -> Option<&Arc<rustclaw_tool::McpHost>> {
+        self.mcp_host.as_ref()
+    }
+
+    /// A3: 注入确定性生命周期钩子注册表 (`SessionStart` / `PreInvocation` / `PreToolUse` / `PostToolUse` / `PostInvocation` / `Stop`)。
+    pub fn with_hook_registry(mut self, hooks: Arc<hooks::HookRegistry>) -> Self {
+        self.hook_registry = hooks;
+        self
+    }
+
+    pub fn hook_registry(&self) -> &Arc<hooks::HookRegistry> {
+        &self.hook_registry
+    }
+
     pub fn with_compressor(mut self, compressor: Arc<ContextCompressor>) -> Self {
         self.context_compressor = Some(compressor);
         self
@@ -533,6 +696,7 @@ impl AgentRuntime {
     pub fn with_session_store(mut self, store: Arc<rustclaw_storage::SQLiteSessionStore>) -> Self {
         self.tool_registry
             .register(Arc::new(SessionSearchTool::new(store.clone())));
+        self.dynamic_scheduler.set_store(store.clone());
         self.session_manager = self.session_manager.with_store(store);
         self
     }
@@ -563,6 +727,56 @@ impl AgentRuntime {
     pub fn with_approval_hook(mut self, hook: ApprovalHook) -> Self {
         self.approval_hook = Some(hook);
         self
+    }
+
+    /// A6: 设置支持会话级 `"Always Allow"` 授权缓存的增强型审批回调。
+    pub fn with_scoped_approval_hook(mut self, hook: ScopedApprovalHook) -> Self {
+        self.scoped_approval_hook = Some(hook);
+        self
+    }
+
+    /// A6: 设置三维边界权限引擎（工作区文件边界 × 命令前缀 × 网络域名）。
+    pub fn with_permission_engine(mut self, engine: rustclaw_tool::PermissionEngine) -> Self {
+        self.permission_engine = engine;
+        self
+    }
+
+    pub fn permission_cache(&self) -> &Arc<rustclaw_tool::SessionPermissionCache> {
+        &self.permission_cache
+    }
+
+    pub fn interaction_registry(&self) -> &Arc<interaction::InteractionRegistry> {
+        &self.interaction_registry
+    }
+
+    pub fn provider_client(&self) -> &ProviderClient {
+        &self.provider_client
+    }
+
+    pub fn subagent_coordinator(&self) -> &Arc<multi_agent::SubagentCoordinator> {
+        &self.subagent_coordinator
+    }
+
+    pub fn set_session_cwd(&self, session_key: &str, dir: std::path::PathBuf) {
+        self.session_cwds.insert(session_key.to_string(), dir);
+    }
+
+    pub fn session_cwd(&self, session_key: &str) -> Option<std::path::PathBuf> {
+        self.session_cwds.get(session_key).map(|d| d.value().clone())
+    }
+
+    pub fn clear_session_cwd(&self, session_key: &str) {
+        self.session_cwds.remove(session_key);
+    }
+
+    /// A5: 供确定性 `run_workflow` IPC 在指定会话权限与沙盒上下文下执行单个工具。
+    pub async fn execute_tool_for_session(
+        &self,
+        tool_call: &ToolCall,
+        session_key: &str,
+    ) -> Result<String, AgentError> {
+        self.execute_tool(tool_call, session_key, &self.tool_policy)
+            .await
     }
 
     pub fn tool_policy(&self) -> &ToolPolicy {
@@ -603,6 +817,26 @@ impl AgentRuntime {
         policy_override: Option<ToolPolicy>,
         extra_system_instruction: Option<&str>,
     ) -> Result<AgentResponse, AgentError> {
+        self.process_with_loop_tiered(
+            envelope,
+            budget_override,
+            policy_override,
+            extra_system_instruction,
+            None,
+        )
+        .await
+    }
+
+    /// A5: 支持按 `model_tier` (`inherit` / `lite` / `fast` / `pro`) 路由至不同成本与速度模型的增强循环入口。
+    pub(crate) async fn process_with_loop_tiered(
+        &self,
+        envelope: Envelope,
+        budget_override: Option<u32>,
+        policy_override: Option<ToolPolicy>,
+        extra_system_instruction: Option<&str>,
+        model_tier: Option<&str>,
+    ) -> Result<AgentResponse, AgentError> {
+        let active_provider = self.provider_client.for_tier(model_tier);
         let session_key = envelope.session_key.clone();
         // P2-17: 按调用者取有效工具策略 (子 Agent 只读模式可传入收紧后的 policy_override)
         let policy = policy_override
@@ -626,7 +860,26 @@ impl AgentRuntime {
 
         let lane = route_lane(&session_key);
 
+        // A4: 非系统唤醒的外部入站活跃消息，立即触发 `timer_condition = "any"` 定时器的提前取消
+        if envelope.channel != "system_wakeup" {
+            self.task_manager.notify_activity_only(&session_key, "user");
+        }
+        let _ = self.session_sandbox.ensure_dirs(&session_key);
         self.session_manager.get_or_create(&session_key, &envelope.channel, &lane);
+        // A3: 新会话首次进入时触发 SessionStart 钩子
+        for start_note in self
+            .hook_registry
+            .run_session_start(&session_key, &envelope.channel)
+            .await
+        {
+            let sys_msg = Message {
+                role: Role::System,
+                content: Content::text(start_note),
+            };
+            self.session_sandbox.record_message(&session_key, &sys_msg);
+            self.session_manager.add_message(&session_key, sys_msg);
+        }
+        self.session_sandbox.record_message(&session_key, &envelope.message);
         self.session_manager.add_message(&session_key, envelope.message);
         self.emit_event(AgentEvent::Status { session: session_key.clone(), status: "started".to_string() });
         metrics::inc(&metrics::LOOPS_STARTED);
@@ -637,11 +890,16 @@ impl AgentRuntime {
         let deadline = Instant::now() + Duration::from_millis(self.config.max_loop_duration_ms);
         let mut iterations = 0;
         let mut total_tool_calls: u32 = 0;
+        let mut stop_continuation_count: u32 = 0;
         let mut seen_tool_calls: HashMap<String, u32> = HashMap::new();
         let mut consecutive_duplicate_rounds: u32 = 0;
+        let unattended_channel = matches!(
+            envelope.channel.as_str(),
+            "webhook" | "subagent" | "schedule" | "system_wakeup"
+        ) || session_key.starts_with("badge-");
         let non_interactive_channel = matches!(
             envelope.channel.as_str(),
-            "http" | "websocket" | "webhook" | "subagent" | "schedule"
+            "http" | "webhook" | "subagent" | "schedule" | "system_wakeup"
         ) || session_key.starts_with("badge-");
 
         loop {
@@ -725,6 +983,8 @@ impl AgentRuntime {
                     .available_schemas()
                     .into_iter()
                     .filter(|s| policy.is_allowed(&s.name))
+                    // 无人值守通道 (定时任务/子代理/工牌/Webhook) 隐藏 ask_question
+                    .filter(|s| !(unattended_channel && s.name == interaction::ASK_QUESTION_TOOL_NAME))
                     // 请求-响应型网关通道无法交互式回复 `/approve`,隐藏需人工审批的工具以免诱导无效挂起
                     .filter(|s| !(non_interactive_channel && policy.requires_approval(&s.name)))
                     .map(|s| {
@@ -750,9 +1010,49 @@ impl AgentRuntime {
                 }
             }
 
-            // 组装本轮发送给 LLM 的消息 (临时,不落盘): [base_system, memory?, active_plan?, ...history]
+            // A3: PreInvocation 生命周期钩子（带 invocation_num 防多轮重复注入）
+            let pre_inv = self
+                .hook_registry
+                .run_pre_invocation(&session_key, iterations, history.len())
+                .await;
+            if pre_inv.terminate {
+                let note = pre_inv
+                    .reason
+                    .as_deref()
+                    .unwrap_or("[未完成 · 由 PreInvocation Hook 终止]");
+                return Ok(self.partial_response(&session_key, note));
+            }
+
+            // A2: 收集近期上下文文本，动态匹配 `trigger: glob` 路径感知规则
+            let glob_rules_block = self.skill_manager.as_ref().and_then(|sm| {
+                let mut snippets: Vec<String> = Vec::new();
+                for msg in history.iter().rev().take(8) {
+                    match &msg.content {
+                        Content::Text(t) => snippets.push(t.clone()),
+                        Content::ToolUse { tool_calls, text } => {
+                            if let Some(t) = text {
+                                snippets.push(t.clone());
+                            }
+                            for tc in tool_calls {
+                                snippets.push(tc.arguments.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let refs: Vec<&str> = snippets.iter().map(String::as_str).collect();
+                sm.format_matching_glob_rules_prompt(&refs)
+            });
+
+            // 组装本轮发送给 LLM 的消息 (临时,不落盘): [base_system, memory?, workspace_hint?, glob_rules?, active_plan?, ...history]
             // G2: 稳定的 base system prompt 置于最前,保证可缓存前缀稳定。
             let mut messages = history;
+            for injected in pre_inv.inject_messages {
+                messages.push(Message {
+                    role: Role::System,
+                    content: Content::text(injected),
+                });
+            }
             if let Some(plan_ref) = self.session_plans.get(&session_key) {
                 if let Some(plan_block) = builtin_tools::format_active_plan(&plan_ref) {
                     messages.insert(
@@ -763,6 +1063,26 @@ impl AgentRuntime {
                         },
                     );
                 }
+            }
+            if let Some(glob_block) = glob_rules_block {
+                messages.insert(
+                    0,
+                    Message {
+                        role: Role::System,
+                        content: Content::text(glob_block),
+                    },
+                );
+            }
+            if !is_badge && !tool_schemas.is_empty() {
+                messages.insert(
+                    0,
+                    Message {
+                        role: Role::System,
+                        content: Content::text(
+                            self.session_sandbox.format_workspace_hint(&session_key),
+                        ),
+                    },
+                );
             }
             if let Some(ref memory) = self.memory_manager {
                 let memory_text = memory.get_memory_text();
@@ -784,7 +1104,7 @@ impl AgentRuntime {
             }
 
             // P1-5: LLM 调用与取消竞速 (长响应期间用户可中止)
-            let llm_call = self.provider_client.complete_with_tools(messages.clone(), tool_schemas);
+            let llm_call = active_provider.complete_with_tools(messages.clone(), tool_schemas);
             let llm_result = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => {
@@ -832,18 +1152,58 @@ impl AgentRuntime {
 
             if tool_calls.is_empty() {
                 // 若模型将全部输出耗在 <think> 中导致可见正文为空,补一次无工具直答收尾
-                if response_text.trim().is_empty() && self.provider_client.is_configured() {
+                if response_text.trim().is_empty() && active_provider.is_configured() {
                     let mut synth_msgs = messages;
                     synth_msgs.push(Message {
                         role: Role::System,
                         content: Content::text("请基于以上上下文与工具查询结果，直接给出清晰完整的最终回答，不要留空。"),
                     });
-                    if let Ok(fallback_answer) = self.provider_client.complete(synth_msgs).await {
+                    if let Ok(fallback_answer) = active_provider.complete(synth_msgs).await {
                         let (_, cleaned) = rustclaw_provider::strip_thinking_blocks(&fallback_answer);
                         if !cleaned.is_empty() {
                             response_text = cleaned;
                         }
                     }
+                }
+
+                // A3 + A4: Stop 生命周期钩子 —— 完成度确定性验收拦截（根据 TaskManager 真实计算 fully_idle）
+                let fully_idle = self
+                    .task_manager
+                    .list_tasks(Some(&session_key))
+                    .iter()
+                    .all(|t| t.is_daemon || t.state != rustclaw_tool::TaskRunState::Running);
+                let stop_out = self
+                    .hook_registry
+                    .run_stop(
+                        &session_key,
+                        "completed",
+                        &response_text,
+                        fully_idle,
+                        stop_continuation_count,
+                    )
+                    .await;
+                if stop_out.should_continue {
+                    stop_continuation_count += 1;
+                    iterations += 1;
+                    metrics::inc(&metrics::ITERATIONS);
+                    if !response_text.trim().is_empty() {
+                        let draft_msg = Message {
+                            role: Role::Assistant,
+                            content: Content::text(response_text),
+                        };
+                        self.session_sandbox.record_message(&session_key, &draft_msg);
+                        self.session_manager.add_message(&session_key, draft_msg);
+                    }
+                    let cont_prompt = Message {
+                        role: Role::User,
+                        content: Content::text(format!(
+                            "[系统验收拦截 · Stop Hook]: {}",
+                            stop_out.reason.unwrap_or_default()
+                        )),
+                    };
+                    self.session_sandbox.record_message(&session_key, &cont_prompt);
+                    self.session_manager.add_message(&session_key, cont_prompt);
+                    continue;
                 }
 
                 if total_tool_calls >= 5 {
@@ -859,6 +1219,7 @@ impl AgentRuntime {
                     role: Role::Assistant,
                     content: Content::text(response_text.clone()),
                 };
+                self.session_sandbox.record_message(&session_key, &assistant_message);
                 self.session_manager.add_message(&session_key, assistant_message.clone());
 
                 return Ok(AgentResponse {
@@ -894,8 +1255,10 @@ impl AgentRuntime {
             } else {
                 Some(response_text.clone())
             };
+            let tool_use_msg = Message::tool_use(call_specs, assistant_text);
+            self.session_sandbox.record_message(&session_key, &tool_use_msg);
             self.session_manager
-                .add_message(&session_key, Message::tool_use(call_specs, assistant_text));
+                .add_message(&session_key, tool_use_msg);
 
             for tool_call in &tool_calls {
                 total_tool_calls += 1;
@@ -953,10 +1316,9 @@ impl AgentRuntime {
                 _ = cancel_rx.changed() => {
                     // 取消时先补齐 tool_result 占位,保住 tool_use/tool_result 配对不变量
                     for tool_call in &tool_calls {
-                        self.session_manager.add_message(
-                            &session_key,
-                            Message::tool_result(&tool_call.id, &tool_call.name, "[已取消]"),
-                        );
+                        let cancel_msg = Message::tool_result(&tool_call.id, &tool_call.name, "[已取消]");
+                        self.session_sandbox.record_message(&session_key, &cancel_msg);
+                        self.session_manager.add_message(&session_key, cancel_msg);
                     }
                     self.emit_event(AgentEvent::Status { session: session_key.clone(), status: "cancelled".to_string() });
                     metrics::inc(&metrics::LOOPS_CANCELLED);
@@ -985,14 +1347,17 @@ impl AgentRuntime {
                             pending_image = extract_renderable_image(&result);
                         }
                         // C1: 工具结果以 tool 角色 + tool_call_id 回灌,而非 System 文本
-                        // P1-11: 超长结果截断后再入历史,防单条结果顶爆上下文
+                        // P1-11 + A7: 全量原始输出追加至 transcript_full.jsonl,超长结果截断并内嵌精确回查行号指针
+                        let compact = self.session_sandbox.record_and_truncate_tool_result(
+                            &session_key,
+                            &tool_call.id,
+                            &tool_call.name,
+                            &result,
+                            self.config.max_tool_result_chars,
+                        );
                         self.session_manager.add_message(
                             &session_key,
-                            Message::tool_result(
-                                &tool_call.id,
-                                &tool_call.name,
-                                truncate_tool_result(&result, self.config.max_tool_result_chars),
-                            ),
+                            Message::tool_result(&tool_call.id, &tool_call.name, compact),
                         );
                     }
                     Err(e) => {
@@ -1009,13 +1374,17 @@ impl AgentRuntime {
                         });
                         metrics::inc(&metrics::TOOL_FAILURES);
                         // C1: 工具错误同样以 tool 角色回灌,保持 tool_calls/tool_result 配对
+                        let err_text = format!("error: {}", e);
+                        let compact_err = self.session_sandbox.record_and_truncate_tool_result(
+                            &session_key,
+                            &tool_call.id,
+                            &tool_call.name,
+                            &err_text,
+                            self.config.max_tool_result_chars,
+                        );
                         self.session_manager.add_message(
                             &session_key,
-                            Message::tool_result(
-                                &tool_call.id,
-                                &tool_call.name,
-                                format!("error: {}", e),
-                            ),
+                            Message::tool_result(&tool_call.id, &tool_call.name, compact_err),
                         );
                     }
                 }
@@ -1023,6 +1392,7 @@ impl AgentRuntime {
 
             // 有可渲染图片时直接回给用户 (所有 tool_result 已回灌,配对完整)
             if let Some(image_message) = pending_image {
+                self.session_sandbox.record_message(&session_key, &image_message);
                 self.session_manager
                     .add_message(&session_key, image_message.clone());
                 return Ok(AgentResponse {
@@ -1030,6 +1400,27 @@ impl AgentRuntime {
                     message: image_message,
                     tool_calls: vec![],
                 });
+            }
+
+            // A3: PostInvocation 生命周期钩子
+            let post_inv = self
+                .hook_registry
+                .run_post_invocation(&session_key, iterations, tool_calls.len())
+                .await;
+            for injected in post_inv.inject_messages {
+                let sys_msg = Message {
+                    role: Role::System,
+                    content: Content::text(injected),
+                };
+                self.session_sandbox.record_message(&session_key, &sys_msg);
+                self.session_manager.add_message(&session_key, sys_msg);
+            }
+            if post_inv.terminate {
+                let note = post_inv
+                    .reason
+                    .as_deref()
+                    .unwrap_or("[未完成 · 由 PostInvocation Hook 终止]");
+                return Ok(self.partial_response(&session_key, note));
             }
 
             iterations += 1;
@@ -1077,6 +1468,7 @@ impl AgentRuntime {
             role: Role::Assistant,
             content: Content::text(text),
         };
+        self.session_sandbox.record_message(session_key, &message);
         self.session_manager.add_message(session_key, message.clone());
         AgentResponse {
             session_key: session_key.to_string(),
@@ -1139,6 +1531,13 @@ impl AgentRuntime {
             );
         }
         let mut prompt = format!("{}\n\n{}", date_line, self.base_system_prompt);
+        // A2: `trigger: always_on` 规则排在 base_system_prompt 之后，保证稳定前缀命中 Prompt Cache
+        if let Some(ref sm) = self.skill_manager {
+            if let Some(always_rules) = sm.format_always_on_rules_prompt() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&always_rules);
+            }
+        }
         if has_tools {
             if let Some(ref sm) = self.skill_manager {
                 let catalog = sm.get_sop_catalog();
@@ -1153,6 +1552,14 @@ impl AgentRuntime {
                     if prompt.ends_with('\n') {
                         prompt.pop();
                     }
+                }
+            }
+            if let Some(ref host) = self.mcp_host {
+                if let Some(mcp_catalog) = host.format_lazy_catalog_prompt() {
+                    prompt.push_str(
+                        "\n\n## 已挂载的外部 MCP 工具目录 (先用 `mcp_tool_inspect` 查看参数 Schema，再用 `call_mcp_tool` 调用)\n",
+                    );
+                    prompt.push_str(&mcp_catalog);
                 }
             }
         }
@@ -1482,36 +1889,35 @@ impl AgentRuntime {
         session_key: &str,
         policy: &ToolPolicy,
     ) -> Result<String, AgentError> {
+        // A1: 若通过 `call_mcp_tool` 间接调用外部 MCP 工具，同步按限定名 `mcp__<server>__<tool>` 应用 ToolPolicy 与审批门控，防止绕过策略!
+        let virtual_mcp_target = if tool_call.name == rustclaw_tool::CALL_MCP_TOOL_NAME {
+            let srv = tool_call.arguments.get("server").and_then(|v| v.as_str());
+            let tl = tool_call.arguments.get("tool").and_then(|v| v.as_str());
+            match (srv, tl) {
+                (Some(s), Some(t)) => Some(rustclaw_tool::qualified_mcp_tool_name(s, t)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let qualified_name = virtual_mcp_target
+            .clone()
+            .unwrap_or_else(|| tool_call.name.clone());
+
         // G1: 策略门控 —— 黑名单拒绝 (P2-17: policy 已按调用者解析)
-        if !policy.is_allowed(&tool_call.name) {
+        if !policy.is_allowed(&tool_call.name)
+            || virtual_mcp_target
+                .as_deref()
+                .is_some_and(|qn| !policy.is_allowed(qn))
+        {
+            let target = virtual_mcp_target.as_deref().unwrap_or(&tool_call.name);
             let reason = "denied by tool policy".to_string();
             self.emit_event(AgentEvent::ToolDenied {
-                tool_name: tool_call.name.clone(),
+                tool_name: target.to_string(),
                 reason: reason.clone(),
             });
-            return Err(AgentError::ToolError(format!("tool '{}' {}", tool_call.name, reason)));
-        }
-        // G1: 需审批的工具,执行前征求批准 (无 hook → fail-closed 拒绝)
-        if policy.requires_approval(&tool_call.name) {
-            let approved = match &self.approval_hook {
-                Some(hook) => {
-                    hook(
-                        tool_call.name.clone(),
-                        tool_call.arguments.clone(),
-                        session_key.to_string(),
-                    )
-                    .await
-                }
-                None => false,
-            };
-            if !approved {
-                let reason = "requires approval, not granted".to_string();
-                self.emit_event(AgentEvent::ToolDenied {
-                    tool_name: tool_call.name.clone(),
-                    reason: reason.clone(),
-                });
-                return Err(AgentError::ToolError(format!("tool '{}' {}", tool_call.name, reason)));
-            }
+            return Err(AgentError::ToolError(format!("tool '{}' {}", target, reason)));
         }
 
         let tool = self.tool_registry.get(&tool_call.name)
@@ -1526,9 +1932,183 @@ impl AgentRuntime {
             )));
         }
 
-        // G10 / Item 5: 内置会话关联工具需要感知当前会话 key (不来自模型,由内核安全注入)。
-        let mut arguments = tool_call.arguments.clone();
-        if tool_call.name == builtin_tools::SUBAGENT_TOOL_NAME {
+        // A3: PreToolUse 生命周期钩子（参数校验后、审批与执行前：支持四态决策与顶层参数覆写）
+        let pre_hook = self
+            .hook_registry
+            .run_pre_tool_use(
+                session_key,
+                &tool_call.name,
+                &qualified_name,
+                &tool_call.arguments,
+            )
+            .await;
+        if pre_hook.decision == hooks::PreToolDecision::Deny {
+            let reason = pre_hook
+                .reason
+                .unwrap_or_else(|| "denied by PreToolUse hook".to_string());
+            self.emit_event(AgentEvent::ToolDenied {
+                tool_name: qualified_name.clone(),
+                reason: reason.clone(),
+            });
+            return Err(AgentError::ToolError(format!(
+                "tool '{}' {}",
+                qualified_name, reason
+            )));
+        }
+
+        let mut user_arguments = tool_call.arguments.clone();
+        let mut hook_rewrite_notice: Option<String> = None;
+        if let Some(overwritten) = pre_hook.overwritten_args {
+            if let Err(msg) = validate_tool_args(&tool.schema().parameters, &overwritten) {
+                return Err(AgentError::ToolError(format!(
+                    "PreToolUse hook produced invalid arguments for '{}': {}",
+                    tool_call.name, msg
+                )));
+            }
+            user_arguments = overwritten;
+            hook_rewrite_notice = Some(format!(
+                "[Hook Notice: PreToolUse hook rewrote parameter(s): {}]\n",
+                pre_hook.rewritten_keys.join(", ")
+            ));
+        }
+
+        // A5: 若当前会话绑定了独立隔离工作树 (`worktree` / `clone`)，将文件类工具的相对路径解析至该隔离目录
+        let sub_cwd_opt = self.session_cwd(session_key);
+        if let Some(ref sub_cwd) = sub_cwd_opt {
+            if matches!(
+                tool_call.name.as_str(),
+                "file_read"
+                    | "file_write"
+                    | "file_edit"
+                    | "dir_list"
+                    | "grep_search"
+                    | "resume_read"
+            ) {
+                if let Some(rel_str) = user_arguments
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                {
+                    let p = std::path::Path::new(&rel_str);
+                    if !p.is_absolute() {
+                        if let Some(obj) = user_arguments.as_object_mut() {
+                            obj.insert(
+                                "path".to_string(),
+                                serde_json::Value::String(
+                                    sub_cwd.join(p).to_string_lossy().to_string(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // A6: 三维边界权限引擎判定 (文件工作区内外 × 命令前缀 × 网络域名)
+        let perm_verdict = self
+            .permission_engine
+            .evaluate(&qualified_name, &user_arguments);
+        if let rustclaw_tool::PermissionVerdict::Deny { reason } = perm_verdict {
+            self.emit_event(AgentEvent::ToolDenied {
+                tool_name: qualified_name.clone(),
+                reason: reason.clone(),
+            });
+            return Err(AgentError::ToolError(format!(
+                "tool '{}' {}",
+                qualified_name, reason
+            )));
+        }
+
+        // G1 + A3 + A6: 综合判定是否需要审批，并接入会话级作用域授权缓存
+        // 安全硬底线: `dyn_skill_*` 始终 ForceAsk，任何配置、Hook 或会话缓存均不可豁免！
+        let is_force_ask = qualified_name.starts_with(rustclaw_tool::SKILL_TOOL_PREFIX)
+            || tool_call.name.starts_with(rustclaw_tool::SKILL_TOOL_PREFIX)
+            || pre_hook.decision == hooks::PreToolDecision::ForceAsk
+            || matches!(
+                perm_verdict,
+                rustclaw_tool::PermissionVerdict::ForceAsk { .. }
+            );
+
+        let scope_key = match &perm_verdict {
+            rustclaw_tool::PermissionVerdict::Ask { scope, .. } => scope.clone(),
+            _ => self
+                .permission_engine
+                .compute_scope_key(&qualified_name, &user_arguments),
+        };
+
+        let policy_demands_ask = match perm_verdict {
+            rustclaw_tool::PermissionVerdict::ExplicitAllow => false,
+            _ => {
+                policy.requires_approval(&tool_call.name)
+                    || virtual_mcp_target
+                        .as_deref()
+                        .is_some_and(|qn| policy.requires_approval(qn))
+            }
+        };
+        let boundary_or_hook_demands_ask = pre_hook.decision == hooks::PreToolDecision::Ask
+            || matches!(perm_verdict, rustclaw_tool::PermissionVerdict::Ask { .. });
+
+        let cached_allowed = !is_force_ask
+            && self
+                .permission_cache
+                .is_granted(session_key, &qualified_name, &scope_key);
+
+        let needs_approval_now =
+            is_force_ask || ((policy_demands_ask || boundary_or_hook_demands_ask) && !cached_allowed);
+
+        if needs_approval_now {
+            let target_name = qualified_name.clone();
+            let decision = if let Some(ref scoped_hook) = self.scoped_approval_hook {
+                scoped_hook(
+                    target_name.clone(),
+                    user_arguments.clone(),
+                    session_key.to_string(),
+                    scope_key.clone(),
+                )
+                .await
+            } else if let Some(ref hook) = self.approval_hook {
+                if hook(
+                    target_name.clone(),
+                    user_arguments.clone(),
+                    session_key.to_string(),
+                )
+                .await
+                {
+                    rustclaw_tool::ApprovalDecision::AllowOnce
+                } else {
+                    rustclaw_tool::ApprovalDecision::Deny
+                }
+            } else {
+                rustclaw_tool::ApprovalDecision::Deny
+            };
+
+            if decision == rustclaw_tool::ApprovalDecision::AllowForSession && !is_force_ask {
+                self.permission_cache
+                    .grant_for_session(session_key, &target_name, &scope_key);
+            }
+
+            if !decision.is_approved() {
+                let reason = "requires approval, not granted".to_string();
+                self.emit_event(AgentEvent::ToolDenied {
+                    tool_name: target_name.clone(),
+                    reason: reason.clone(),
+                });
+                return Err(AgentError::ToolError(format!(
+                    "tool '{}' {}",
+                    target_name, reason
+                )));
+            }
+        }
+
+        // G10 / Item 5 / A5: 内置会话关联工具需要感知当前会话 key 与隔离工作区 (在 PreToolUse 之后由内核安全注入，防止 Hook 伪造)。
+        let mut arguments = user_arguments.clone();
+        if matches!(
+            tool_call.name.as_str(),
+            builtin_tools::SUBAGENT_TOOL_NAME
+                | multi_agent::INVOKE_SUBAGENT_TOOL_NAME
+                | multi_agent::MANAGE_SUBAGENTS_TOOL_NAME
+                | multi_agent::RUN_WORKFLOW_TOOL_NAME
+        ) {
             if let Some(obj) = arguments.as_object_mut() {
                 obj.insert(
                     "_parent_session_key".to_string(),
@@ -1537,7 +2117,13 @@ impl AgentRuntime {
             }
         } else if matches!(
             tool_call.name.as_str(),
-            builtin_tools::SESSION_SEARCH_TOOL_NAME | builtin_tools::PLAN_MANAGE_TOOL_NAME
+            builtin_tools::SESSION_SEARCH_TOOL_NAME
+                | builtin_tools::PLAN_MANAGE_TOOL_NAME
+                | "shell_exec"
+                | rustclaw_tool::MANAGE_TASK_TOOL_NAME
+                | schedule_tool::SCHEDULE_TOOL_NAME
+                | interaction::ASK_QUESTION_TOOL_NAME
+                | multi_agent::SEND_MESSAGE_TOOL_NAME
         ) {
             if let Some(obj) = arguments.as_object_mut() {
                 obj.insert(
@@ -1546,11 +2132,22 @@ impl AgentRuntime {
                 );
             }
         }
+        if let Some(ref sub_cwd) = sub_cwd_opt {
+            if matches!(tool_call.name.as_str(), "shell_exec" | "shell_inspect") {
+                if let Some(obj) = arguments.as_object_mut() {
+                    obj.insert(
+                        "_cwd_override".to_string(),
+                        serde_json::Value::String(sub_cwd.to_string_lossy().to_string()),
+                    );
+                }
+            }
+        }
 
-        // A3: 强制工具超时,避免挂死的 MCP/HTTP 工具无限期占住会话锁。
+        // 强制工具超时,避免挂死的 MCP/HTTP 工具无限期占住会话锁。
         let timeout = Duration::from_millis(self.config.tool_timeout_ms);
-        let result = match tokio::time::timeout(timeout, tool.execute(arguments)).await {
-            Ok(Ok(v)) => v,
+        let exec_outcome = tokio::time::timeout(timeout, tool.execute(arguments)).await;
+        let raw_result = match exec_outcome {
+            Ok(Ok(v)) => v.to_string(),
             Ok(Err(e)) => return Err(AgentError::ToolError(e.to_string())),
             Err(_) => {
                 return Err(AgentError::ToolError(format!(
@@ -1560,7 +2157,24 @@ impl AgentRuntime {
             }
         };
 
-        Ok(result.to_string())
+        // A3: PostToolUse 生命周期钩子（支持敏感输出脱敏与附加诊断）
+        let post_hook = self
+            .hook_registry
+            .run_post_tool_use(
+                session_key,
+                &tool_call.name,
+                &qualified_name,
+                &user_arguments,
+                &raw_result,
+                false,
+            )
+            .await;
+        let mut final_text = post_hook.final_result;
+        if let Some(notice) = hook_rewrite_notice {
+            final_text = format!("{}{}", notice, final_text);
+        }
+
+        Ok(final_text)
     }
 
     pub fn session_manager(&self) -> &SessionManager {
@@ -1581,22 +2195,37 @@ impl AgentRuntime {
 
     pub fn delete_session(&self, key: &str) {
         self.session_manager.delete(key);
-        // R1: 同步移除会话锁与活跃计划,避免 DashMap 无界增长
+        // R1 + A7: 同步移除会话锁、活跃计划与会话沙盒目录,避免无界增长
         self.session_locks.remove(key);
         self.cancel_tokens.remove(key);
         self.session_plans.remove(key);
+        self.session_sandbox.remove_session_dir(key);
+        self.hook_registry.clear_session(key);
+        self.task_manager.cleanup_session_tasks(key, true);
+        self.dynamic_scheduler.cancel_session_non_daemon(key, true);
+        self.permission_cache.clear_session(key);
+        self.interaction_registry.clear_session(key);
+        self.session_cwds.remove(key);
     }
 
     /// 构造研究子代理专用的只读工具策略: 在继承基础策略拒绝项的基础上,剥离一切写盘/任意命令/递归派生工具。
-    fn build_research_subagent_policy(&self) -> ToolPolicy {
+    pub(crate) fn build_research_subagent_policy(&self) -> ToolPolicy {
         let mut denied = self.tool_policy.denied_tools.clone();
         for mutating in [
             "shell_exec",
+            "manage_task",
+            "schedule",
+            "ask_question",
             "file_write",
             "file_edit",
             "opencode_generate",
             "skill_manage",
             "spawn_subagent",
+            "define_subagent",
+            "invoke_subagent",
+            "send_message",
+            "manage_subagents",
+            "run_workflow",
             "image_gen",
             "xhs_reach",
             "boss_zhipin_reach",
@@ -1643,19 +2272,20 @@ impl AgentRuntime {
             &child_key,
             Message { role: Role::User, content: Content::text(task) },
         );
-        let (policy_override, extra_prompt) = match mode {
+        let (policy_override, extra_prompt, tier) = match mode {
             SubAgentMode::Research => (
                 Some(self.build_research_subagent_policy()),
                 Some(
                     "## 独立研究子代理模式 (只读上下文隔离)\n\
                      你正在独立的只读子会话中为父智能体执行专项调研或代码核查。请主动利用只读搜索与查看工具搜集一手证据，交叉核实关键事实、版本号、日期或文件路径与行号；最终仅向父会话返回一份结构紧凑、论据确凿、附带明确来源（URL 或文件路径:行号）的结论报告，不要倾倒未经提炼的原始长文。",
                 ),
+                self.provider_client.has_tier("fast").then_some("fast"),
             ),
-            SubAgentMode::General => (None, None),
+            SubAgentMode::General => (None, None, None),
         };
 
         let resp = self
-            .process_with_loop_options(envelope, Some(budget), policy_override, extra_prompt)
+            .process_with_loop_tiered(envelope, Some(budget), policy_override, extra_prompt, tier)
             .await?;
         let text = match resp.message.content {
             Content::Text(t) => t,
@@ -1669,10 +2299,21 @@ impl AgentRuntime {
         Ok((child_key, text))
     }
 
-    /// G10: 注册 `spawn_subagent` 工具 (需在 Arc 包装后调用,工具持 Weak 防循环引用)。
+    /// G10 + A5: 注册多智能体与确定性工作流编排工具族 (`spawn_subagent` + `define_subagent` + `invoke_subagent` + `send_message` + `manage_subagents` + `run_workflow`)。
     pub fn enable_subagent(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
         self.tool_registry
-            .register(Arc::new(builtin_tools::SubAgentTool::new(Arc::downgrade(self))));
+            .register(Arc::new(builtin_tools::SubAgentTool::new(weak.clone())));
+        self.tool_registry
+            .register(Arc::new(multi_agent::DefineSubagentTool::new(weak.clone())));
+        self.tool_registry
+            .register(Arc::new(multi_agent::InvokeSubagentTool::new(weak.clone())));
+        self.tool_registry
+            .register(Arc::new(multi_agent::SendMessageTool::new(weak.clone())));
+        self.tool_registry
+            .register(Arc::new(multi_agent::ManageSubagentsTool::new(weak.clone())));
+        self.tool_registry
+            .register(Arc::new(multi_agent::RunWorkflowTool::new(weak)));
     }
 
     /// 周期性维护 (R1/R3): 清理过期/超限会话,并回收对应的会话锁。
@@ -1682,6 +2323,9 @@ impl AgentRuntime {
         for key in &removed {
             self.session_locks.remove(key);
             self.session_plans.remove(key);
+            self.session_sandbox.cleanup_scratch(key);
+            self.task_manager.cleanup_session_tasks(key, false);
+            self.dynamic_scheduler.cancel_session_non_daemon(key, false);
         }
         // 回收不再对应活跃会话、且无在途持有者的锁条目
         self.session_locks
@@ -1704,28 +2348,9 @@ impl Drop for CancelGuard<'_> {
 }
 
 /// P1-11: 截断超长工具结果 —— 保头保尾并标注,避免一次大抓取顶爆上下文。
-/// 保头是为了留住结构/状态码,保尾是为了留住结论/错误信息。
+#[allow(dead_code)]
 fn truncate_tool_result(result: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return result.to_string();
-    }
-    let total = result.chars().count();
-    if total <= max_chars {
-        return result.to_string();
-    }
-    let head_len = max_chars * 2 / 3;
-    let tail_len = max_chars - head_len;
-    let head: String = result.chars().take(head_len).collect();
-    let tail: String = result
-        .chars()
-        .skip(total.saturating_sub(tail_len))
-        .collect();
-    format!(
-        "{}\n\n... [工具结果过长,已截断 {} 个字符;如需完整内容请缩小查询范围或分页] ...\n\n{}",
-        head,
-        total - max_chars,
-        tail
-    )
+    transcript::fallback_truncate(result, max_chars, None)
 }
 
 /// P1-12: 按工具 JSON Schema 校验模型给的参数。返回 Err(说明) 时,

@@ -12,6 +12,59 @@ pub struct Config {
     /// G8: 定时任务 (config.toml `[[schedules]]`),serde default 向后兼容
     #[serde(default)]
     pub schedules: Vec<ScheduleConfig>,
+    /// A2: 插件启停状态 (`[plugins.<name>] enabled = true|false`),不污染插件自身目录
+    #[serde(default)]
+    pub plugins: std::collections::HashMap<String, PluginToggleConfig>,
+}
+
+/// A2: 单个插件在用户配置中的启停开关
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginToggleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PluginToggleConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// A5: 模型分级路由映射 (`[agent.model_tiers]`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelTiersConfig {
+    /// 极速低成本模型 (高并发提取/分类)
+    #[serde(default)]
+    pub lite: Option<String>,
+    /// 均衡轻量模型 (常规 `research` 子代理默认路由)
+    #[serde(default)]
+    pub fast: Option<String>,
+    /// 旗舰深度推理模型
+    #[serde(default)]
+    pub pro: Option<String>,
+}
+
+/// A6: 三维细粒度边界权限配置 (`[tools.permissions]`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionPolicyConfig {
+    /// 工作区内文件读写策略: "allow" (默认) | "ask" | "deny"
+    #[serde(default)]
+    pub workspace_files: Option<String>,
+    /// 工作区外文件读写策略: "ask" (默认) | "allow" | "deny"
+    #[serde(default)]
+    pub non_workspace_files: Option<String>,
+    /// 允许免审或放行的命令前缀白名单 (按 argv 前缀匹配, 如 "cargo test")
+    #[serde(default)]
+    pub command_allowlist: Vec<String>,
+    /// 明确拒绝的命令前缀黑名单
+    #[serde(default)]
+    pub command_denylist: Vec<String>,
+    /// 允许访问的网络域名白名单 (为空时不额外限制)
+    #[serde(default)]
+    pub network_domain_allowlist: Vec<String>,
+    /// 明确拒绝访问的网络域名黑名单
+    #[serde(default)]
+    pub network_domain_denylist: Vec<String>,
 }
 
 /// G8: 一条定时任务 — 按固定间隔驱动一次 Agent 循环。
@@ -170,6 +223,9 @@ pub struct AgentConfig {
     /// 可选自定义系统提示词 (追加到内置 Agent 系统提示词之后)
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// A5: 模型分级路由 (`lite` / `fast` / `pro`)
+    #[serde(default)]
+    pub model_tiers: ModelTiersConfig,
 }
 
 fn default_max_loop_duration_ms() -> u64 {
@@ -203,6 +259,9 @@ pub struct ToolConfig {
     /// 缺省为空 = 所有调用者共用全局策略 (旧行为)。
     #[serde(default)]
     pub principals: std::collections::HashMap<String, PrincipalPolicyConfig>,
+    /// A6: 三维边界权限策略配置
+    #[serde(default)]
+    pub permissions: PermissionPolicyConfig,
 }
 
 /// P2-17: 单个调用者的工具策略覆盖 (字段缺省表示沿用全局)
@@ -396,6 +455,7 @@ impl Default for Config {
                 context_window_tokens: default_context_window_tokens(),
                 compression_threshold: default_compression_threshold(),
                 system_prompt: None,
+                model_tiers: ModelTiersConfig::default(),
             },
             tools: ToolConfig {
                 enabled_tools: vec![
@@ -413,6 +473,7 @@ impl Default for Config {
                 max_timeout_ms: 30000,
                 reach: ReachConfig::default(),
                 principals: std::collections::HashMap::new(),
+                permissions: PermissionPolicyConfig::default(),
             },
             providers: vec![ProviderConfig {
                 name: "anthropic".to_string(),
@@ -430,7 +491,19 @@ impl Default for Config {
                 webhook_enabled: false,
             },
             schedules: vec![],
+            plugins: std::collections::HashMap::new(),
         }
+    }
+}
+
+/// 解析单个字符串中的 `env:VARNAME` 间接引用:
+/// - 若以 `env:` 开头,返回对应环境变量值 (未设置时返回 `None`)
+/// - 否则原样返回 `Some(raw.to_string())`
+pub fn resolve_env_value(raw: &str) -> Option<String> {
+    if let Some(var) = raw.strip_prefix("env:") {
+        std::env::var(var.trim()).ok()
+    } else {
+        Some(raw.to_string())
     }
 }
 
@@ -513,12 +586,7 @@ impl Config {
     }
 
     pub fn save(&self, path: Option<PathBuf>) -> anyhow::Result<()> {
-        let config_path = path.unwrap_or_else(|| {
-            dirs::config_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("rustclaw")
-                .join("config.toml")
-        });
+        let config_path = path.unwrap_or_else(Self::config_path);
 
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -558,13 +626,37 @@ impl Config {
         }
     }
 
-    pub fn config_path() -> PathBuf {
+    /// Profile 级配置根目录 (`~/.config/rustclaw` 或 `~/.config/rustclaw/profiles/<name>`)
+    pub fn profile_config_dir() -> PathBuf {
         Self::profiled(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")))
-            .join("config.toml")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::profile_config_dir().join("config.toml")
     }
 
     pub fn skills_dir() -> PathBuf {
-        Self::profiled(dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))).join("skills")
+        Self::profile_config_dir().join("skills")
+    }
+
+    /// A2: Profile 级全局规则目录 (`<profile_config>/rules`)
+    pub fn rules_dir() -> PathBuf {
+        Self::profile_config_dir().join("rules")
+    }
+
+    /// A2: Profile 级插件目录 (`<profile_config>/plugins`)
+    pub fn plugins_dir() -> PathBuf {
+        Self::profile_config_dir().join("plugins")
+    }
+
+    /// A1: Profile 级 MCP 声明式配置文件 (`<profile_config>/mcp_config.json`)
+    pub fn mcp_config_path() -> PathBuf {
+        Self::profile_config_dir().join("mcp_config.json")
+    }
+
+    /// A3: Profile 级生命周期钩子配置文件 (`<profile_config>/hooks.json`)
+    pub fn hooks_config_path() -> PathBuf {
+        Self::profile_config_dir().join("hooks.json")
     }
 
     /// 待审批技能目录 (`<skills>/pending`)
@@ -593,6 +685,81 @@ impl Config {
             Some(p) => root.join("profiles").join(p),
             None => root,
         }
+    }
+
+    /// A1: Lazy MCP 工具 JSON Schema 磁盘缓存目录 (`<data_dir>/mcp`)
+    pub fn mcp_schema_cache_dir() -> PathBuf {
+        Self::data_dir().join("mcp")
+    }
+
+    /// A7: 所有会话专属隔离目录根 (`<data_dir>/sessions`)
+    pub fn sessions_dir() -> PathBuf {
+        Self::data_dir().join("sessions")
+    }
+
+    /// A7: 将任意 `session_key` 安全映射为无路径穿越、无哈希碰撞的单层目录名。
+    pub fn sanitize_session_key(session_key: &str) -> String {
+        let trimmed = session_key.trim();
+        if trimmed.is_empty() {
+            return "anonymous".to_string();
+        }
+        let is_clean = trimmed.len() <= 64
+            && !trimmed.starts_with('.')
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if is_clean {
+            return trimmed.to_string();
+        }
+        let mut fnv: u64 = 0xcbf29ce484222325;
+        for b in trimmed.as_bytes() {
+            fnv ^= *b as u64;
+            fnv = fnv.wrapping_mul(0x100000001b3);
+        }
+        let mut prefix: String = trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        while prefix.starts_with('.') {
+            prefix.remove(0);
+        }
+        let prefix: String = prefix.chars().take(48).collect();
+        if prefix.is_empty() {
+            format!("s-{:08x}", (fnv & 0xffff_ffff) as u32)
+        } else {
+            format!("{}-{:08x}", prefix, (fnv & 0xffff_ffff) as u32)
+        }
+    }
+
+    /// A7: 指定会话的沙盒根目录 (`<data_dir>/sessions/<sanitized_session_key>`)
+    pub fn session_dir(session_key: &str) -> PathBuf {
+        Self::sessions_dir().join(Self::sanitize_session_key(session_key))
+    }
+
+    /// A7: 指定会话的结构化交付产物目录 (`<session_dir>/artifacts`)
+    pub fn session_artifacts_dir(session_key: &str) -> PathBuf {
+        Self::session_dir(session_key).join("artifacts")
+    }
+
+    /// A7: 指定会话的临时脚本与中间文件目录 (`<session_dir>/scratch`)
+    pub fn session_scratch_dir(session_key: &str) -> PathBuf {
+        Self::session_dir(session_key).join("scratch")
+    }
+
+    /// A7: 指定会话的双轨轨迹日志目录 (`<session_dir>/logs`)
+    pub fn session_logs_dir(session_key: &str) -> PathBuf {
+        Self::session_dir(session_key).join("logs")
+    }
+
+    /// A4: 指定会话的后台任务输出日志目录 (`<session_dir>/tasks`)
+    pub fn session_tasks_dir(session_key: &str) -> PathBuf {
+        Self::session_dir(session_key).join("tasks")
     }
 }
 

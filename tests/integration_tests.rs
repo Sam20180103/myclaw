@@ -170,3 +170,41 @@ async fn test_skill_stats() {
     assert_eq!(stats.pending, 1);
     assert_eq!(stats.active, 0);
 }
+
+#[tokio::test]
+async fn test_antigravity_evolution_end_to_end_wiring() {
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let agent = Arc::new(
+        AgentRuntime::new(AgentConfig::default())
+            .with_sessions_root(tmp.path().join("sessions")),
+    );
+    agent.enable_subagent();
+
+    // 验证 A4 / A5 / A6 新增工具均已注册进跨 crate AgentRuntime
+    for tool_name in [
+        "manage_task",
+        "schedule",
+        "ask_question",
+        "define_subagent",
+        "invoke_subagent",
+        "send_message",
+        "manage_subagents",
+        "run_workflow",
+    ] {
+        assert!(
+            agent.tool_registry().get(tool_name).is_some(),
+            "missing evolution tool: {tool_name}"
+        );
+    }
+
+    // 验证 A7 会话沙盒目录与双轨轨迹落盘
+    let dirs = agent
+        .session_sandbox()
+        .ensure_dirs("e2e:session:1")
+        .expect("ensure session dirs");
+    assert!(dirs.artifacts.is_dir());
+    assert!(dirs.scratch.is_dir());
+    assert!(dirs.logs.is_dir());
+}

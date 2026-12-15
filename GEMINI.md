@@ -74,8 +74,8 @@ The project uses a Cargo workspace with a layered architecture divided into seve
 ## Verification
 
 ```bash
-cargo test --workspace       # 287 passed
+cargo test --workspace       # 300 passed
 cargo clippy --all-targets   # 0 warnings
 ```
 
-See `docs/architecture.md` for the authoritative v0.56.0 architecture, `docs/ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md` for the v0.60+ evolution blueprint, and `docs/PRODUCTION_READINESS.md` for the production blocker checklist.
+See `docs/architecture.md` for the authoritative v0.60.0 architecture, `docs/ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md` for the Antigravity A1–A7 architecture evolution specification (fully implemented in Phase 25–29), and `docs/PRODUCTION_READINESS.md` for the production blocker checklist.

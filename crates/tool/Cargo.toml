@@ -19,5 +19,10 @@ feed-rs = "1.4"
 base64 = "0.21"
 governor = "0.6"
 uuid = { workspace = true }
+chrono = { workspace = true }
 futures-util = { workspace = true }
 regex = "1"
+rustclaw-config = { path = "../config" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

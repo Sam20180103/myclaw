@@ -6,6 +6,24 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+/// A4: 持久化的动态定时任务记录（支持重启后自动恢复 Cron 与延时任务）
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DynamicScheduleRecord {
+    pub id: String,
+    pub session_key: String,
+    pub channel: String,
+    pub prompt: String,
+    pub cron_expr: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub timer_condition: String,
+    pub exact_timing: bool,
+    pub is_daemon: bool,
+    pub max_iterations: Option<u32>,
+    pub fired_count: u32,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
 /// 跨会话 FTS5 全文检索命中结果 (含 BM25 相关性得分与上下文片段)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSearchHit {
@@ -233,6 +251,21 @@ impl SQLiteSessionStore {
                  channel UNINDEXED,
                  fts_text,
                  tokenize = 'unicode61'
+             );
+             CREATE TABLE IF NOT EXISTS dynamic_schedules (
+                 id TEXT PRIMARY KEY,
+                 session_key TEXT NOT NULL,
+                 channel TEXT NOT NULL,
+                 prompt TEXT NOT NULL,
+                 cron_expr TEXT,
+                 duration_secs INTEGER,
+                 timer_condition TEXT NOT NULL DEFAULT 'never',
+                 exact_timing INTEGER NOT NULL DEFAULT 0,
+                 is_daemon INTEGER NOT NULL DEFAULT 0,
+                 max_iterations INTEGER,
+                 fired_count INTEGER NOT NULL DEFAULT 0,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 created_at INTEGER NOT NULL
              );",
         )?;
         let store = Self {
@@ -610,6 +643,102 @@ impl SQLiteSessionStore {
             }
         }
         lineage
+    }
+
+    /// A4: 插入或更新一条动态调度任务
+    pub fn upsert_dynamic_schedule(&self, rec: &DynamicScheduleRecord) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO dynamic_schedules (
+                id, session_key, channel, prompt, cron_expr, duration_secs,
+                timer_condition, exact_timing, is_daemon, max_iterations,
+                fired_count, enabled, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                prompt = excluded.prompt,
+                cron_expr = excluded.cron_expr,
+                duration_secs = excluded.duration_secs,
+                timer_condition = excluded.timer_condition,
+                exact_timing = excluded.exact_timing,
+                is_daemon = excluded.is_daemon,
+                max_iterations = excluded.max_iterations,
+                fired_count = excluded.fired_count,
+                enabled = excluded.enabled",
+            rusqlite::params![
+                rec.id,
+                rec.session_key,
+                rec.channel,
+                rec.prompt,
+                rec.cron_expr,
+                rec.duration_secs.map(|d| d as i64),
+                rec.timer_condition,
+                i32::from(rec.exact_timing),
+                i32::from(rec.is_daemon),
+                rec.max_iterations.map(|m| m as i64),
+                rec.fired_count as i64,
+                i32::from(rec.enabled),
+                rec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A4: 递增动态调度触发计数（若达到 max_iterations 则同步禁用）
+    pub fn record_dynamic_schedule_fired(&self, id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE dynamic_schedules
+             SET fired_count = fired_count + 1,
+                 enabled = CASE
+                     WHEN max_iterations IS NOT NULL AND fired_count + 1 >= max_iterations THEN 0
+                     ELSE enabled
+                 END
+             WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// A4: 删除动态调度任务
+    pub fn delete_dynamic_schedule(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n = conn.execute("DELETE FROM dynamic_schedules WHERE id = ?1", [id])?;
+        Ok(n > 0)
+    }
+
+    /// A4: 列出全部启用的动态调度任务（供网关重启恢复）
+    pub fn list_enabled_dynamic_schedules(&self) -> Vec<DynamicScheduleRecord> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, session_key, channel, prompt, cron_expr, duration_secs,
+                    timer_condition, exact_timing, is_daemon, max_iterations,
+                    fired_count, enabled, created_at
+             FROM dynamic_schedules
+             WHERE enabled = 1
+             ORDER BY created_at ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok(DynamicScheduleRecord {
+                id: row.get(0)?,
+                session_key: row.get(1)?,
+                channel: row.get(2)?,
+                prompt: row.get(3)?,
+                cron_expr: row.get(4)?,
+                duration_secs: row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+                timer_condition: row.get(6)?,
+                exact_timing: row.get::<_, i32>(7)? != 0,
+                is_daemon: row.get::<_, i32>(8)? != 0,
+                max_iterations: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
+                fired_count: row.get::<_, i64>(10)?.max(0) as u32,
+                enabled: row.get::<_, i32>(11)? != 0,
+                created_at: row.get(12)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
     }
 }
 

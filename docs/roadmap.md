@@ -1,8 +1,8 @@
 # RustClaw 开发任务进度
 
-> 版本: v0.56.0 (下一阶段演进蓝图: [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md))
+> 版本: v0.60.0 (演进设计文档: [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md))
 > 日期: 2026-12-15
-> 状态: Phase 24 完成 (v0.56.0) ✅ · Phase 25–29 对标 Google Antigravity 架构演进规划就绪
+> 状态: Phase 25–29 对标 Google Antigravity 架构演进全部完成 (v0.60.0) ✅
 
 ---
 
@@ -35,27 +35,28 @@
 | Phase 22 | 技能执行闭环 (Shell/Python 可调用) | 2天 | ✅ 完成 |
 | Phase 23 | 原生 Gemini Provider + `thought_signature` 跨厂商兼容 + 冷却熔断器 + 会议端点 | 3天 | ✅ 完成 |
 | Phase 24 | 正交工作区原语 + 零配置级联联网检索 + `SKILL.md` 专家 SOP 懒加载 + `plan_manage`/只读子代理扇出/FTS5 召回 | 1周 | ✅ 完成 |
-| Phase 25 | **[Antigravity A1+A7]** 通用 `mcp_config` (`stdio`/Streamable HTTP) + Eager/Lazy Schema 按需加载 + 双轨无损轨迹与 `artifacts/` 目录 | 1-2周 | 📋 规划 |
-| Phase 26 | **[Antigravity A2+A3]** 工作区 5 层定制发现 (`Rules` + 目录型 `SKILL.md` + `Plugin`) + Lifecycle Hooks (`PreToolUse`/`PostToolUse`/`Stop`) | 1-2周 | 📋 规划 |
-| Phase 27 | **[Antigravity A4]** 响应式异步任务总线 (`WaitMsBeforeAsync` + `TaskManager` + 动态 `schedule` + Reactive Inbox 唤醒) | 1-2周 | 📋 规划 |
-| Phase 28 | **[Antigravity A6]** 多通道结构化追问 `ask_question` (飞书卡片/微信序号菜单/WS) + 三维边界权限与会话授权缓存 | 1周 | 📋 规划 |
-| Phase 29 | **[Antigravity A5]** 有状态多轮 Subagent (`send_message`) + `ModelTier` 分级路由 + `git worktree` 写隔离 + `run_workflow` 脚本编排 | 2周 | 📋 规划 |
+| Phase 25 | **[Antigravity A1+A7]** 通用 `mcp_config` (`stdio`/Streamable HTTP) + Eager/Lazy Schema 按需加载 + 双轨无损轨迹与 `artifacts/` 目录 | 1-2周 | ✅ 完成 |
+| Phase 26 | **[Antigravity A2+A3]** 工作区 5 层定制发现 (`Rules` + 目录型 `SKILL.md` + `Plugin`) + Lifecycle Hooks (`PreToolUse`/`PostToolUse`/`Stop`) | 1-2周 | ✅ 完成 |
+| Phase 27 | **[Antigravity A4]** 响应式异步任务总线 (`WaitMsBeforeAsync` + `TaskManager` + 动态 `schedule` + Reactive Inbox 唤醒) | 1-2周 | ✅ 完成 |
+| Phase 28 | **[Antigravity A6]** 多通道结构化追问 `ask_question` (飞书卡片/微信序号菜单/WS) + 三维边界权限与会话授权缓存 | 1周 | ✅ 完成 |
+| Phase 29 | **[Antigravity A5]** 有状态多轮 Subagent (`send_message`) + `ModelTier` 分级路由 + `git worktree` 写隔离 + `run_workflow` 脚本编排 | 2周 | ✅ 完成 |
 
-**当前基线: v0.56.0** (287 tests, clippy 0 warnings)
+**当前基线: v0.60.0** (300 tests, clippy 0 warnings)
 
 ---
 
-## Phase 25 – 29: 对标 Google Antigravity 的下一代架构演进 📋
+## Phase 25 – 29: 对标 Google Antigravity 的下一代架构演进 ✅
 
+> **完成日期**: 2026-12-15 (v0.60.0)
 > **设计文档**: [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md)
 
-| Phase | 编号 | 核心架构升级 | 优先级 |
-|-------|------|-------------|:------:|
-| Phase 25 | A1 + A7 | 通用 MCP 宿主 (`stdio` / `Streamable HTTP`) + **Eager/Lazy 分级 Schema 加载** (`call_mcp_tool` / `read_mcp_resource`) + 双轨无损 `transcript_full.jsonl` 与会话 `artifacts/`/`scratch/` 隔离 | P0 |
-| Phase 26 | A2 + A3 | 工作区向上递归发现 (`AGENTS.md` 条件 Rules + 含 `references/`/`scripts/` 的复合 `SKILL.md` + `plugin.json`) + `PreToolUse`/`PostToolUse`/`Stop` 生命周期钩子 | P0 |
-| Phase 27 | A4 | `WaitMsBeforeAsync` 前后台平滑晋升 + `manage_task` + 动态 `schedule` 工具 (`timer_condition` 提前取消) + Reactive Session Wakeup 免轮询唤醒 | P1 |
-| Phase 28 | A6 | 协议中立 `ask_question` 多通道结构化追问 + 工作区边界/命令前缀/网络域名三维策略与会话级 `"Always Allow"` 授权缓存 | P1 |
-| Phase 29 | A5 | `define_subagent` + `send_message` 多轮有状态子代理 + `ModelTier` (`lite`/`fast`/`pro`) 分级路由 + `git worktree` 并行写隔离 + Python IPC `run_workflow` 确定性编排 | P2 |
+| Phase | 编号 | 核心架构升级 | 状态 |
+|-------|------|-------------|:----:|
+| Phase 25 | A1 + A7 | 通用 MCP 宿主 (`stdio` / `Streamable HTTP`) + **Eager/Lazy 分级 Schema 加载** (`mcp_tool_inspect` / `call_mcp_tool` / `list_mcp_resources` / `read_mcp_resource`) + 双轨无损 `transcript_full.jsonl` 与会话 `artifacts/`/`scratch/` 隔离 (`GET /api/session/:id/artifacts`) | ✅ 完成 |
+| Phase 26 | A2 + A3 | 工作区向上递归发现 (`AGENTS.md` 条件 Rules + 含 `references/`/`scripts/` 的复合 `SKILL.md` + `plugin.json`) + `SessionStart`/`PreInvocation`/`PreToolUse`/`PostToolUse`/`PostInvocation`/`Stop` 生命周期钩子 | ✅ 完成 |
+| Phase 27 | A4 | `WaitMsBeforeAsync` 前后台平滑晋升 + `manage_task` + 动态 `schedule` 工具 (`timer_condition` 提前取消 + SQLite `dynamic_schedules` 持久化) + Reactive Session Wakeup 免轮询唤醒 | ✅ 完成 |
+| Phase 28 | A6 | 协议中立 `ask_question` 多通道结构化追问 (`/api/interactions` + 锁前聊天解挂) + 工作区边界/命令前缀/网络域名三维策略与会话级 `"Always Allow"` 授权缓存 (`dyn_skill_*` 仍强制逐次审批) | ✅ 完成 |
+| Phase 29 | A5 | `define_subagent` + `invoke_subagent` + `send_message` + `manage_subagents` 多轮有状态子代理 + `ModelTier` (`lite`/`fast`/`pro`) 分级路由 + `git worktree` 并行写隔离 + Python IPC `run_workflow` 确定性编排 | ✅ 完成 |
 
 ---
 

@@ -1,3 +1,5 @@
+pub mod customization;
+pub use customization::*;
 pub mod skill_tool;
 pub mod sop;
 pub use sop::*;
@@ -78,6 +80,8 @@ pub struct SkillManager {
     pending_skills: Arc<RwLock<HashMap<String, SkillRecord>>>,
     active_skills: Arc<RwLock<HashMap<String, SkillRecord>>>,
     sop_skills: Arc<RwLock<HashMap<String, SopSkill>>>,
+    customization_opts: RwLock<Option<CustomizationDiscoveryOptions>>,
+    customization_snap: RwLock<Option<CustomizationSnapshot>>,
     approval_tx: Option<mpsc::Sender<SkillApprovalRequest>>,
     /// X-3: 工具注册表 —— 已批准的 Shell/Python 技能注册进去后才真正可被 Agent 调用。
     /// 用 RwLock 是因为注册表要等 `AgentRuntime` 建好之后才能注入。
@@ -162,6 +166,8 @@ impl SkillManager {
             pending_skills: Arc::new(RwLock::new(HashMap::with_capacity(8))),
             active_skills: Arc::new(RwLock::new(HashMap::with_capacity(32))),
             sop_skills: Arc::new(RwLock::new(initial_sops)),
+            customization_opts: RwLock::new(None),
+            customization_snap: RwLock::new(None),
             tool_registry: RwLock::new(None),
             approval_tx: None,
         }
@@ -170,6 +176,56 @@ impl SkillManager {
     pub fn with_approval_channel(mut self, tx: mpsc::Sender<SkillApprovalRequest>) -> Self {
         self.approval_tx = Some(tx);
         self
+    }
+
+    /// A2: 启用五层定制发现（Workspace `.rustclaw/`/`.agents/`/`AGENTS.md` + Profile Rules/Plugins + Builtin）。
+    pub fn with_customization_options(self, opts: CustomizationDiscoveryOptions) -> Self {
+        *self.customization_opts.write() = Some(opts);
+        self
+    }
+
+    /// A2: 立即执行一次五层定制扫描并同步合并发现的复合 `SKILL.md` SOP、条件 `Rules` 与已启用 `Plugins`。
+    pub fn refresh_customizations(&self) -> Option<CustomizationSnapshot> {
+        let opts = self.customization_opts.read().clone()?;
+        let snap = CustomizationSnapshot::discover(&opts);
+        {
+            let mut sops = self.sop_skills.write();
+            for (k, v) in &snap.skills {
+                sops.insert(k.clone(), v.clone());
+            }
+        }
+        *self.customization_snap.write() = Some(snap.clone());
+        Some(snap)
+    }
+
+    pub fn customization_snapshot(&self) -> Option<CustomizationSnapshot> {
+        self.customization_snap.read().clone()
+    }
+
+    pub fn format_always_on_rules_prompt(&self) -> Option<String> {
+        self.customization_snap
+            .read()
+            .as_ref()
+            .and_then(|s| s.format_always_on_rules_prompt())
+    }
+
+    pub fn format_matching_glob_rules_prompt(&self, context_texts: &[&str]) -> Option<String> {
+        self.customization_snap
+            .read()
+            .as_ref()
+            .and_then(|s| s.format_matching_glob_rules_prompt(context_texts))
+    }
+
+    pub fn get_model_decision_rule(&self, name: &str) -> Option<RuleSpec> {
+        let guard = self.customization_snap.read();
+        let snap = guard.as_ref()?;
+        if let Some(r) = snap.model_decision_rules.get(name) {
+            return Some(r.clone());
+        }
+        snap.model_decision_rules
+            .values()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+            .cloned()
     }
 
     pub async fn init(&self) -> Result<(), SkillError> {
@@ -188,6 +244,7 @@ impl SkillManager {
         
         self.load_existing_skills().await?;
         self.load_existing_sops().await?;
+        let _ = self.refresh_customizations();
 
         // X-3: 重启后把盘上的已批准技能重新注册为可调用工具
         let registered = self.register_active_skill_tools();
@@ -702,6 +759,7 @@ fn validate_language_syntax(&self, language: &SkillLanguage, source_code: &str) 
         
         self.load_existing_skills().await?;
         self.load_existing_sops().await?;
+        let _ = self.refresh_customizations();
         
         let after_count = self.active_skills.read().len();
         
@@ -859,14 +917,19 @@ fn validate_language_syntax(&self, language: &SkillLanguage, source_code: &str) 
     }
 
     pub fn get_sop_catalog(&self) -> Vec<(String, String)> {
-        let mut catalog: Vec<(String, String)> = self
+        let mut map: std::collections::BTreeMap<String, String> = self
             .sop_skills
             .read()
             .values()
             .map(|s| (s.name.clone(), s.description.clone()))
             .collect();
-        catalog.sort_by(|a, b| a.0.cmp(&b.0));
-        catalog
+        if let Some(ref snap) = *self.customization_snap.read() {
+            for (name, rule) in &snap.model_decision_rules {
+                map.entry(name.clone())
+                    .or_insert_with(|| format!("[Rule] {}", rule.description));
+            }
+        }
+        map.into_iter().collect()
     }
 
     pub fn get_sop(&self, name: &str) -> Option<SopSkill> {

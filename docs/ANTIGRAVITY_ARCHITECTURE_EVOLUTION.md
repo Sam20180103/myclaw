@@ -1,6 +1,7 @@
 # 对标 Google Antigravity 的架构演进设计 (v0.60+ Blueprint)
 
-> **基线版本**: RustClaw v0.56.0
+> **当前落地版本**: RustClaw v0.60.0 (Phase 25–29 / A1–A7 已全部实装并通过 300 项全量测试验证 ✅)
+> **演进起点**: RustClaw v0.56.0
 > **参考架构**: Google Antigravity (AGY Runtime / Customization Engine / MCP Host / Workflow SDK)
 > **前序对照**: [FRAMEWORK_GAP_ANALYSIS.md](FRAMEWORK_GAP_ANALYSIS.md) (v0.48 对标 Hermes Agent / OpenClaw，G1–G12 已在 v0.52 闭环)
 > **配套主文档**: [architecture.md](architecture.md) · [roadmap.md](roadmap.md)
@@ -267,10 +268,10 @@ flowchart TD
 
 按**“先解耦减负（省 Token、去硬编码）→ 再打通异步与定制 → 最后做重编排”**的投入产出比排序：
 
-| 阶段 | 对应方案 | 核心交付物 | 验收标准 (Goal-Driven Verification) | 优先级 |
-|------|---------|-----------|------------------------------------|:------:|
-| **Phase 25** | **A1 + A7** | 通用 `mcp_config` (`stdio` + `Streamable HTTP`) + **Eager/Lazy Schema 按需加载** (`call_mcp_tool`) + **双轨无损轨迹与 `artifacts/`/`scratch/` 目录** | 1. 零改 Rust 代码挂载外部 `stdio` MCP Server；<br>2. Lazy 模式下 20+ MCP 工具仅占 <300 prompt tokens；<br>3. >16k 工具输出截断后可通过 `transcript_full.jsonl` 精确找回中间行 | **P0** |
-| **Phase 26** | **A2 + A3** | 工作区层级发现 (`AGENTS.md` Rules + 目录型 `SKILL.md` 含 `references/`/`scripts/` + `plugin.json`) + **Lifecycle Hooks (`PreToolUse`/`PostToolUse`/`Stop`)** | 1. CWD 向上自动发现 `.rustclaw/` 与 `.agents/` 并按路径去重；<br>2. `PreToolUse` Hook 可拦截危险参数、动态覆写参数；<br>3. `Stop` Hook 可在验证未通过时强制续跑且不死循环 | **P0** |
-| **Phase 27** | **A4** | **响应式异步任务总线**：`WaitMsBeforeAsync` + `TaskManager` (`manage_task`) + 动态 `schedule` 工具 + **Reactive Inbox 唤醒** | 1. >2s 长命令自动转后台并立即释放会话锁；<br>2. 后台任务结束自动唤醒会话并推送通道通知；<br>3. 动态定时器支持 `timer_condition` 提前取消与 SQLite 持久化 | **P1** |
-| **Phase 28** | **A6** | **`ask_question` 结构化多通道追问**（飞书卡片/微信序号菜单/WS）+ **三维边界权限矩阵与会话级 `"Always Allow"` 授权缓存** | 1. `ask_question` 挂起期间不阻塞 `/stop` 等通道指令；<br>2. 工作区内安全读写免审、外部路径 `ask`、同会话同类授权可缓存、`dyn_skill_*` 仍强制逐次审批 | **P1** |
-| **Phase 29** | **A5** | **有状态多轮 Subagent** (`define_subagent` / `send_message`) + **`ModelTier` 分级路由** (`lite/fast/pro`) + **`git worktree` 写隔离** + `run_workflow` 脚本编排 | 1. `send_message` 可多轮复用同一子代理上下文；<br>2. `research` 子代理自动路由至 `fast` 模型；<br>3. 两个 `worktree` 模式子代理并行改同一文件无竞态冲突 | **P2** |
+| 阶段 | 对应方案 | 核心交付物 | 验收标准 (Goal-Driven Verification) | 状态 |
+|------|---------|-----------|------------------------------------|:----:|
+| **Phase 25** | **A1 + A7** | 通用 `mcp_config` (`stdio` + `Streamable HTTP`) + **Eager/Lazy Schema 按需加载** (`call_mcp_tool`) + **双轨无损轨迹与 `artifacts/`/`scratch/` 目录** | 1. 零改 Rust 代码挂载外部 `stdio` MCP Server；<br>2. Lazy 模式下 20+ MCP 工具仅占 <300 prompt tokens；<br>3. >16k 工具输出截断后可通过 `transcript_full.jsonl` 精确找回中间行 | ✅ 已完成 (`mcp_host.rs` / `transcript.rs`) |
+| **Phase 26** | **A2 + A3** | 工作区层级发现 (`AGENTS.md` Rules + 目录型 `SKILL.md` 含 `references/`/`scripts/` + `plugin.json`) + **Lifecycle Hooks (`PreToolUse`/`PostToolUse`/`Stop`)** | 1. CWD 向上自动发现 `.rustclaw/` 与 `.agents/` 并按路径去重；<br>2. `PreToolUse` Hook 可拦截危险参数、动态覆写参数；<br>3. `Stop` Hook 可在验证未通过时强制续跑且不死循环 | ✅ 已完成 (`customization.rs` / `hooks.rs`) |
+| **Phase 27** | **A4** | **响应式异步任务总线**：`WaitMsBeforeAsync` + `TaskManager` (`manage_task`) + 动态 `schedule` 工具 + **Reactive Inbox 唤醒** | 1. >2s 长命令自动转后台并立即释放会话锁；<br>2. 后台任务结束自动唤醒会话并推送通道通知；<br>3. 动态定时器支持 `timer_condition` 提前取消与 SQLite 持久化 | ✅ 已完成 (`task_manager.rs` / `schedule_tool.rs`) |
+| **Phase 28** | **A6** | **`ask_question` 结构化多通道追问**（飞书卡片/微信序号菜单/WS）+ **三维边界权限矩阵与会话级 `"Always Allow"` 授权缓存** | 1. `ask_question` 挂起期间不阻塞 `/stop` 等通道指令；<br>2. 工作区内安全读写免审、外部路径 `ask`、同会话同类授权可缓存、`dyn_skill_*` 仍强制逐次审批 | ✅ 已完成 (`interaction.rs` / `permission.rs`) |
+| **Phase 29** | **A5** | **有状态多轮 Subagent** (`define_subagent` / `send_message`) + **`ModelTier` 分级路由** (`lite/fast/pro`) + **`git worktree` 写隔离** + `run_workflow` 脚本编排 | 1. `send_message` 可多轮复用同一子代理上下文；<br>2. `research` 子代理自动路由至 `fast` 模型；<br>3. 两个 `worktree` 模式子代理并行改同一文件无竞态冲突 | ✅ 已完成 (`multi_agent.rs`) |

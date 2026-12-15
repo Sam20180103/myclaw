@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-RustClaw (crate: `rustclaw`) is a local AI agent gateway implemented as a Cargo workspace. A long-running gateway accepts messages over multiple channels (WebSocket / HTTP / Webhook / Feishu / WeChat), routes them to an agent runtime that drives an LLM loop with tool calls, and persists sessions and memory. Architecture is inspired by OpenClaw / Hermes Agent / Google Antigravity. Documentation is primarily in Chinese; `docs/architecture.md` is the authoritative design doc (currently v0.56.0), and `docs/ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md` tracks the v0.60+ evolution blueprint.
+RustClaw (crate: `rustclaw`) is a local AI agent gateway implemented as a Cargo workspace. A long-running gateway accepts messages over multiple channels (WebSocket / HTTP / Webhook / Feishu / WeChat), routes them to an agent runtime that drives an LLM loop with tool calls, and persists sessions and memory. Architecture is inspired by OpenClaw / Hermes Agent / Google Antigravity. Documentation is primarily in Chinese; `docs/architecture.md` is the authoritative design doc (currently v0.60.0), and `docs/ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md` documents the v0.60.0 Antigravity evolution upgrades (A1–A7, Phase 25–29).
 
 ## Build / test / run
 

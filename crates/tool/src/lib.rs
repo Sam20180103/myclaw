@@ -7,6 +7,15 @@ use std::sync::Arc;
 mod workspace_ops;
 pub use workspace_ops::*;
 
+pub mod mcp_host;
+pub use mcp_host::*;
+
+pub mod permission;
+pub use permission::*;
+
+pub mod task_manager;
+pub use task_manager::*;
+
 pub mod reach;
 pub use reach::*;
 
@@ -148,7 +157,9 @@ impl Tool for FileReadTool {
                         "description": "Path to the file to read (must be within allowed directories)"
                     },
                     "start_line": {"type":"integer", "minimum":1, "default":1},
-                    "end_line": {"type":"integer", "minimum":1}
+                    "end_line": {"type":"integer", "minimum":1},
+                    "byte_offset": {"type":"integer", "minimum":0, "description":"Optional UTF-8 byte offset within the selected line range (useful for reading slices of very long JSONL lines)"},
+                    "max_chars": {"type":"integer", "minimum":1, "description":"Optional maximum characters to return from the selected range"}
                 },
                 "required": ["path"]
             }),
@@ -187,6 +198,9 @@ impl FileWriteTool {
                 .parent()
                 .unwrap_or(std::path::Path::new("."));
             let canonical = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+            if workspace_ops::is_extra_allowed_path(&canonical) {
+                return Ok(());
+            }
             let path_str = canonical.to_string_lossy();
             let allowed = self.allowed_dirs.iter().any(|dir| path_str.starts_with(dir));
             if !allowed {
@@ -244,6 +258,14 @@ impl Tool for FileWriteTool {
 
         self.validate_path(path)?;
 
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            }
+        }
+
         tokio::fs::write(path, content)
             .await
             .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
@@ -254,6 +276,7 @@ impl Tool for FileWriteTool {
 
 pub struct ShellExecTool {
     sandbox: SandboxExecutor,
+    task_manager: Option<Arc<TaskManager>>,
 }
 
 impl Default for ShellExecTool {
@@ -265,7 +288,15 @@ impl Default for ShellExecTool {
             .unwrap_or_default();
         Self {
             sandbox: SandboxExecutor::new(SandboxConfig::default()).with_backend(backend),
+            task_manager: None,
         }
+    }
+}
+
+impl ShellExecTool {
+    pub fn with_task_manager(mut self, task_manager: Arc<TaskManager>) -> Self {
+        self.task_manager = Some(task_manager);
+        self
     }
 }
 
@@ -282,13 +313,25 @@ impl Tool for ShellExecTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "shell_exec".to_string(),
-            description: "Execute a shell command with sandbox protection (timeout: 30s)".to_string(),
+            description: "Execute a shell command with sandbox protection. Set wait_ms_before_async (500-10000) to smoothly background slow commands and release the session lock.".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
                         "description": "Command to execute"
+                    },
+                    "wait_ms_before_async": {
+                        "type": "integer",
+                        "description": "Optional milliseconds (500..=10000) to wait before promoting the command to background TaskManager"
+                    },
+                    "is_daemon": {
+                        "type": "boolean",
+                        "description": "Set true for long-lived daemon/server processes that keep running indefinitely"
+                    },
+                    "notification_timeout_secs": {
+                        "type": "integer",
+                        "description": "Optional seconds after backgrounding to receive a still-running status notification"
                     }
                 },
                 "required": ["command"]
@@ -301,8 +344,44 @@ impl Tool for ShellExecTool {
             .get("command")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidParams("Missing 'command' parameter".to_string()))?;
+        let wait_ms = params
+            .get("wait_ms_before_async")
+            .and_then(|v| v.as_u64());
+        let is_daemon = params
+            .get("is_daemon")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let notify_secs = params
+            .get("notification_timeout_secs")
+            .and_then(|v| v.as_u64());
+        let session_key = params
+            .get("_current_session_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        let cwd_override = params
+            .get("_cwd_override")
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from);
 
-        self.sandbox.execute_command(command).await
+        if let Some(ref mgr) = self.task_manager {
+            if wait_ms.is_some() || is_daemon {
+                return mgr
+                    .execute_with_async_promotion(
+                        session_key,
+                        command,
+                        &self.sandbox,
+                        wait_ms,
+                        is_daemon,
+                        notify_secs,
+                        cwd_override.as_deref(),
+                    )
+                    .await;
+            }
+        }
+
+        self.sandbox
+            .execute_command_in_dir(command, cwd_override.as_deref())
+            .await
     }
 }
 
@@ -796,18 +875,43 @@ impl SandboxExecutor {
         &self.backend
     }
 
-    pub async fn execute_command(
-        &self,
-        command: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    pub fn ensure_command_allowed(&self, command: &str) -> Result<(), ToolError> {
         if self.is_command_denied(command) {
             return Err(ToolError::SandboxViolation(
                 "Command is not allowed".to_string(),
             ));
         }
+        Ok(())
+    }
 
-        let (program, args) = self.backend.build_invocation(command, self.config.max_memory_mb);
-        self.run(tokio::process::Command::new(program).args(args)).await
+    pub fn build_backend_invocation(&self, command: &str) -> (String, Vec<String>) {
+        self.backend
+            .build_invocation(command, self.config.max_memory_mb)
+    }
+
+    pub async fn execute_command(
+        &self,
+        command: &str,
+    ) -> Result<serde_json::Value, ToolError> {
+        self.execute_command_in_dir(command, None).await
+    }
+
+    pub async fn execute_command_in_dir(
+        &self,
+        command: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<serde_json::Value, ToolError> {
+        self.ensure_command_allowed(command)?;
+
+        let (program, args) = self.build_backend_invocation(command);
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args);
+        if let Some(dir) = cwd {
+            if dir.is_dir() {
+                cmd.current_dir(dir);
+            }
+        }
+        self.run(&mut cmd).await
     }
 
     async fn run(&self, command: &mut tokio::process::Command) -> Result<serde_json::Value, ToolError> {

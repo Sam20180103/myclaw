@@ -1,11 +1,34 @@
 use super::{ExecutionBackend, SandboxExecutor, ShellExecTool, Tool, ToolError, ToolSchema};
 use async_trait::async_trait;
+use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tokio::fs;
 use ToolError::{ExecutionFailed, InvalidParams, SandboxViolation};
+
+static EXTRA_ALLOWED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+
+/// 注册运行时额外放行的目录（如会话沙盒 `<sessions_root>` 或按需加载的 `skill_root_dir`），
+/// 使配置了显式 `allowed_dirs` 白名单时仍可正常读写会话 `artifacts/` / `transcript_full.jsonl` 与技能 `references/`。
+pub fn register_extra_allowed_dir(dir: impl Into<PathBuf>) {
+    let dir = dir.into();
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    EXTRA_ALLOWED_DIRS
+        .get_or_init(|| RwLock::new(HashSet::new()))
+        .write()
+        .insert(canonical);
+}
+
+pub fn is_extra_allowed_path(canonical: &Path) -> bool {
+    let Some(lock) = EXTRA_ALLOWED_DIRS.get() else {
+        return false;
+    };
+    lock.read().iter().any(|root| canonical.starts_with(root))
+}
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, ToolError> {
     serde_json::from_value(params).map_err(|e| InvalidParams(e.to_string()))
@@ -20,7 +43,7 @@ async fn validate_path(dirs: &[String], path: &str) -> Result<PathBuf, ToolError
         return Err(SandboxViolation("Path traversal not allowed".into()));
     }
     let canonical = fs::canonicalize(path).await.map_err(failed)?;
-    if dirs.is_empty() {
+    if dirs.is_empty() || is_extra_allowed_path(&canonical) {
         return Ok(canonical);
     }
     for dir in dirs {
@@ -45,6 +68,7 @@ pub(super) async fn read_file(
     let line = |key: &str| {
         params
             .get(key)
+            .filter(|v| !v.is_null())
             .map(|v| {
                 v.as_u64()
                     .filter(|n| *n > 0)
@@ -54,6 +78,16 @@ pub(super) async fn read_file(
     };
     let start = line("start_line")?;
     let end = line("end_line")?;
+    let byte_offset = params
+        .get("byte_offset")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_u64()
+                .ok_or_else(|| InvalidParams("byte_offset must be a non-negative integer".into()))
+        })
+        .transpose()?;
+    let max_chars = line("max_chars")?.map(|n| n as usize);
+
     let mut content = fs::read_to_string(path).await.map_err(failed)?;
     let total = content.lines().count() as u64;
     let first = start.unwrap_or(1);
@@ -66,10 +100,20 @@ pub(super) async fn read_file(
             .take(end.unwrap_or(total).min(total) as usize)
             .skip((first - 1).min(total) as usize)
             .collect();
-    } else if let Some((limit, _)) = content.char_indices().nth(200_000) {
+    }
+    let range_line_count = content.lines().count() as u64;
+    if let Some(off) = byte_offset {
+        let mut idx = (off as usize).min(content.len());
+        while idx < content.len() && !content.is_char_boundary(idx) {
+            idx += 1;
+        }
+        content = content[idx..].to_string();
+    }
+    let char_cap = max_chars.unwrap_or(200_000);
+    if let Some((limit, _)) = content.char_indices().nth(char_cap) {
         content.truncate(limit);
     }
-    let last = (first - 1 + content.lines().count() as u64).min(total);
+    let last = (first - 1 + range_line_count).min(total);
     Ok(json!({"content":content,"total_lines":total,"start_line":first,"end_line":last}))
 }
 
@@ -329,12 +373,27 @@ impl Tool for GrepSearchTool {
                 continue;
             }
             for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-                if re.is_match(line) {
+                if let Some(m) = re.find(line) {
                     if matches.len() == limit {
                         truncated = true;
                         break 'search;
                     }
-                    matches.push(json!({"file":path.to_string_lossy(),"line":i+1,"text":line}));
+                    let text = if line.len() > 1000 {
+                        let mut s = m.start().saturating_sub(240);
+                        while s > 0 && !line.is_char_boundary(s) {
+                            s -= 1;
+                        }
+                        let mut e = (m.end() + 240).min(line.len());
+                        while e < line.len() && !line.is_char_boundary(e) {
+                            e += 1;
+                        }
+                        let prefix = if s > 0 { "..." } else { "" };
+                        let suffix = if e < line.len() { "..." } else { "" };
+                        format!("{prefix}{}{suffix}", &line[s..e])
+                    } else {
+                        line.to_string()
+                    };
+                    matches.push(json!({"file":path.to_string_lossy(),"line":i+1,"text":text,"byte_offset":m.start()}));
                 }
             }
         }
@@ -613,6 +672,11 @@ impl Tool for ShellInspectTool {
                     .env("PATH", "/usr/bin:/bin")
                     .env("LC_ALL", "C.UTF-8")
                     .args(&argv[1..]);
+                if let Some(dir) = params.get("_cwd_override").and_then(|v| v.as_str()) {
+                    if Path::new(dir).is_dir() {
+                        process.current_dir(dir);
+                    }
+                }
                 process
             }
             ExecutionBackend::Docker { .. } => {

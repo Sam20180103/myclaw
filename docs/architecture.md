@@ -1,10 +1,10 @@
 # RustClaw 技术架构文档
 
-> **当前基线版本**: v0.56.0 (287 workspace tests · `cargo clippy --all-targets` 0 warnings)
+> **当前基线版本**: v0.60.0 (300 workspace tests · `cargo clippy --all-targets` 0 warnings)
 > **更新日期**: 2026-12-15
 > **架构谱系**: 参考 OpenClaw (多通道网关控制平面) · Nous Research Hermes Agent (三层记忆与自进化闭环) · **Google Antigravity** (渐进式定制、懒加载工具与响应式多智能体运行时)
 > **配套文档**:
-> - [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md) — 对标 Antigravity 的 v0.60+ 下一代架构演进设计 (A1–A7)
+> - [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md) — 对标 Antigravity 的 v0.60.0 架构演进实装规范 (A1–A7 全部落地)
 > - [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) — 生产加固阻塞项清单与实测验证记录
 > - [FRAMEWORK_GAP_ANALYSIS.md](FRAMEWORK_GAP_ANALYSIS.md) — v0.48 对标 Hermes / OpenClaw 历史差距闭环记录 (G1–G12)
 > - [roadmap.md](roadmap.md) — 阶段交付进度与后续演进路线图
@@ -292,11 +292,15 @@ RustClaw 严格区分**声明式知识流程 (零代码执行风险)** 与 **动
 | `GET` | `/api/session/{id}` | 查看指定会话详情 |
 | `DELETE` | `/api/session/{id}` | 删除指定会话并清理内存状态 |
 | `POST` | `/api/session/{id}/cancel` | 协作式中止指定会话正在执行的推理/工具循环（返回部分结果） |
+| `GET` | `/api/session/{id}/artifacts` | 列出指定会话 `artifacts/` 目录下的交付产物（支持 `?file=<rel_path>` 安全读取正文） |
 | `GET` | `/api/agent` | 列出所有 Agent 会话运行视图 |
 | `GET` | `/api/agent/{id}` | 获取指定 Agent 会话详情与完整消息列表 |
 | `GET` | `/api/tools` | 列出当前注册表的**真实可调用工具清单**（含 `is_skill` / `available` / `allowed` / `requires_approval` 状态） |
+| `GET` | `/api/mcp` | 查看声明式 `mcp_config.json` 已挂载 MCP Servers 及 Lazy 目录状态 |
 | `GET` | `/api/tools/approvals` | 查询当前挂起等待裁决的工具调用审批请求 |
-| `POST` | `/api/tools/approvals/{id}` | 裁决挂起的工具调用：`{ "approved": true \| false }` |
+| `POST` | `/api/tools/approvals/{id}` | 裁决挂起的工具调用：`{ "approved": true \| false, "always_allow": true \| false }` |
+| `GET` | `/api/interactions` | 查询当前挂起等待回答的结构化人机追问 (`ask_question`) |
+| `POST` | `/api/interactions/{id}` | 提交结构化追问答案解挂会话 |
 | `GET` | `/api/skill` | 列出动态技能（`active` + `pending`）与已加载 SOP |
 | `POST` | `/api/skill` | 提交新的动态技能进入 `pending` 队列 |
 | `POST` | `/api/skill/{id}/approve` | 批准 `pending` 技能移入 `active`；Shell/Python 技能即时上线为 `dyn_skill_*` 可调用工具 |
@@ -363,9 +367,9 @@ rustclaw sessions --export sharegpt [--session <key>] [--output trajectories.jso
 
 ---
 
-## 十、下一代架构演进蓝图 (对标 Google Antigravity, v0.60+)
+## 十、对标 Google Antigravity 的七大高阶架构能力 (v0.60.0 已落地)
 
-在完成 Hermes Agent 与 OpenClaw 能力闭环的基础上，RustClaw 下一阶段（Phase 25–29）参考 **Google Antigravity** 的运行时与定制化架构，聚焦以下 **7 项高杠杆演进**（完整契约、流程图与 YAGNI 边界详见 [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md)）：
+在完成 Hermes Agent 与 OpenClaw 能力闭环的基础上，RustClaw 在 Phase 25–29 (v0.60.0) 完整落地了参考 **Google Antigravity** 的 **7 项核心运行时与定制化架构升级**（完整契约、流程图与 YAGNI 边界详见 [ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md](ANTIGRAVITY_ARCHITECTURE_EVOLUTION.md)）：
 
 1. **A1 · 通用 MCP 宿主与 Eager/Lazy 分级 Schema 加载 (P0)**
    以声明式 `mcp_config.json`（同时支持本地 `stdio` 子进程托管与远程 `Streamable HTTP`）替代 `reach.rs` 中按平台硬编码的 6 个 HTTP `McpClient`。默认采用 **Lazy 模式**：仅在系统提示词注入 `<server>: <tool>` 极简名称目录，将完整 JSON Schema 缓存于磁盘，由模型按需检视并经通用 `call_mcp_tool` / `read_mcp_resource` 调用，大幅削减多 MCP 场景的常驻 Prompt Token 消耗。
@@ -398,4 +402,5 @@ rustclaw sessions --export sharegpt [--session <key>] [--output trajectories.jso
 | v0.53.0 | 2026-08-14 | 生产上线加固 (P0–P2 + X1/X2)：`sanitize_pairing` 配对安全压缩与丢弃摘要、Token 级预算、`processed_events` 入站幂等、三重预算返回部分结果、锁前聊天指令、并发工具批次、参数 Schema 校验、`/metrics` 与 `/api/usage`、按 `principal` 权限覆盖、修复 axum 0.7 `:id` 路由与 Profile 路径隔离 |
 | v0.54.0 | 2026-08-14 | 技能执行闭环：已批准 Shell/Python 技能注册为 `dyn_skill_*` 可调用沙箱工具、`dyn_skill_` 前缀无条件强制审批、`GET /api/tools` (254 tests) |
 | v0.55.0 | 2026-12 | 原生 Google `GeminiProvider`、`thought_signature` 跨厂商隔离与历史拍平、多 Provider 按错误码冷却熔断器、免工具会议问答/纪要端点 (`/api/meetings/*`) |
-| **v0.56.0** | **2026-12** | **正交原语与专家 SOP 升级**：新增 `file_edit` / `dir_list` / `grep_search` / 免审只读 `shell_inspect` 与 `file_read` 行区间；零密钥级联 `search_reach` (含 Gemini Native Search Grounding + 双语 RSS 重排) 与 `weather_reach`；`SKILL.md` 声明式 SOP 引擎与免审 `skill_load` 懒加载；`plan_manage` 步骤规划、`spawn_subagent` `research` 只读隔离与 `tasks` 并发扇出、`session_search` FTS5+BM25 跨会话召回 (287 tests) |
+| v0.56.0 | 2026-12 | 正交原语与专家 SOP 升级：新增 `file_edit` / `dir_list` / `grep_search` / 免审只读 `shell_inspect` 与 `file_read` 行区间；零密钥级联 `search_reach` (含 Gemini Native Search Grounding + 双语 RSS 重排) 与 `weather_reach`；`SKILL.md` 声明式 SOP 引擎与免审 `skill_load` 懒加载；`plan_manage` 步骤规划、`spawn_subagent` `research` 只读隔离与 `tasks` 并发扇出、`session_search` FTS5+BM25 跨会话召回 (287 tests) |
+| **v0.60.0** | **2026-12-15** | **对标 Google Antigravity 架构全面升级 (Phase 25–29, A1–A7)**：通用 `mcp_config.json` (`stdio` + `Streamable HTTP`) 与 Eager/Lazy 分级 Schema 加载 (`mcp_tool_inspect`/`call_mcp_tool`/Resources)；五层递归定制发现 (`AGENTS.md` 条件 `Rules`、带 `references/`/`scripts/` 的复合目录 `SKILL.md`、`Plugin` 包)；6 类确定性 Lifecycle Hooks (`PreToolUse` 覆写/四态决策、`Stop` 防早停)；`WaitMsBeforeAsync` 异步任务总线 + `manage_task` + 动态 `schedule` (`timer_condition` 提前取消 + SQLite 持久化) + Reactive Wakeup；多通道结构化追问 `ask_question` + 三维边界权限与会话授权缓存；有状态多轮 Subagent (`define_subagent`/`invoke_subagent`/`send_message`/`manage_subagents`) + `ModelTier` 分级路由 + `git worktree` 并行写隔离 + Python IPC `run_workflow` (300 tests, clippy 0 warnings) |

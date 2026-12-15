@@ -25,3 +25,7 @@ rustclaw-skill = { path = "../skill" }
 rustclaw-memory = { path = "../memory" }
 rustclaw-compression = { path = "../compression" }
 rustclaw-storage = { path = "../storage" }
+rustclaw-config = { path = "../config" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
